@@ -144,7 +144,7 @@ Tras reiniciar el PC hay que ejecutar `strix-serve up`, salvo que actives
 | Motor | Imagen | Pesos | Notas |
 |---|---|---|---|
 | `gufo` | `ghcr.io/gufo-org/toolboxes/gufo-runtime:latest` | `.gguf` en `~/gufo/models` | el de siempre; admite varias instancias |
-| `halogen` | `ghcr.io/peonist-ai/halogen-flash-server:0.23.9` | `.hgn` en `~/halogen-models` | Qwen3.8-Flash-Next y derivados; **un solo proceso** |
+| `halogen` | `ghcr.io/peonist-ai/halogen-flash-server:0.23.9` | `.hgn` en `~/.strix-serve/engines/halogen/models` | Qwen3.8-Flash-Next y derivados; **un solo proceso** |
 
 El motor activo se guarda en `state/engine`. `up` sin modelo repite el que
 hubiera; `up <modelo>` vuelve a Gufo.
@@ -159,7 +159,7 @@ distintos). Es el motor de `gufo-stack`: los modelos se instalan con
 
 Imagen cerrada de peonist-ai con kernels escritos para gfx1151. El modelo es un
 repo de Hugging Face (se descarga en el primer arranque) o un `.hgn` que ya
-tengas en `~/halogen-models`:
+tengas en `~/.strix-serve/engines/halogen/models`:
 
     strix-serve up --halogen                                   # Flash-Next (descarga ~118 GiB)
     strix-serve up --halogen qwen38-27b-ht4.hgn                # checkpoint local
@@ -176,6 +176,9 @@ tengas en `~/halogen-models`:
   embeddings, reranker, guardia…) detrás del mismo puerto. Exige el reloj de
   fábrica sostenido (unidad `halogen-fabric-clock` del repo de Halogen);
   `strix-serve doctor --npu` lo comprueba.
+- El modelo también se prepara desde la CLI: `strix-serve install --halogen <repo_o_hgn>`
+  copia un checkpoint a `~/.strix-serve/engines/halogen/models` (o lo registra) y `rm` lo borra; con
+  un repo, los pesos los descarga el propio servidor en el primer arranque.
 - `use`, `add` y las instancias adicionales **no existen** con Halogen.
 
 ### Un solo motor a la vez
@@ -196,6 +199,26 @@ ser pequeño. Con varias instancias, la caché en RAM de cada una se limita a
 `gufo-stack` levantado a mano), lo para y arranca el motor pedido. Si otro
 proceso tiene abierto `/dev/kfd`, lo lista y pregunta; sin terminal hace falta
 `--force`.
+
+### Qué comandos valen con cada motor
+
+| Comando | Gufo | Halogen |
+|---|---|---|
+| `up`, `down`, `status`, `ps`, `logs`, `doctor`, `metrics` | sí | sí |
+| `models` | sí (registro + modelos propios) | sí (checkpoints `.hgn`) |
+| `install <id>` | descarga del registro de gufo | copia el `.hgn` o registra el repo |
+| `rm <id>` | borra un modelo de gufo | borra el checkpoint de halogen |
+| `use <id>` | sí | no (hay un solo modelo: `up --halogen`) |
+| `add` / `remove` (instancias extra) | sí | no |
+| `gufo <comando>` | sí | no (se niega con halogen corriendo) |
+| `component`, `chat`, `lan`, `share`, `unshare`, `keys`, `autostart` | sí | sí (son del stack, no del motor) |
+| `profiles` | sí | sí (cada perfil guarda su motor) |
+
+`install` y `rm` usan el motor activo; con `install --gufo` / `--halogen` se fuerza:
+
+    strix-serve install --halogen qwen38-27b-ht4.hgn   # copia a ~/.strix-serve/engines/halogen/models
+    strix-serve install --halogen peonist-ai/halogen-qwen3.8-flash-next
+    strix-serve rm qwen38-27b-ht4.hgn
 
 ## Componentes opcionales
 
@@ -238,9 +261,14 @@ Sale con 1 si hay algún `[error]`.
 ## Modelos
 
     strix-serve models              # listar (--registry incluye extensiones)
-    strix-serve install <id>        # descargar
+    strix-serve models halogen      # solo los checkpoints .hgn de halogen
+    strix-serve install <id>        # descargar (gufo) / preparar (halogen)
     strix-serve use <id>            # cambiar el modelo principal (solo Gufo)
-    strix-serve rm <id>             # borrar del disco
+    strix-serve rm <id>             # borrar del disco (modelo o checkpoint)
+
+Con Halogen activo (o con `--halogen`), `install` copia el checkpoint a
+`~/.strix-serve/engines/halogen/models` y lo deja elegido; si es un repo de Hugging Face solo lo
+registra, porque los pesos los descarga el servidor en el primer `up`.
 
 En LiteLLM y en el chat cada modelo de Gufo se llama `gufo/<id>`, por ejemplo
 `gufo/qwen27-q4`; `up` los registra y lo confirma. El chat se conecta solo a

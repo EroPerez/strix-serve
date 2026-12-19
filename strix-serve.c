@@ -803,10 +803,14 @@ static long dir_size(const char *path) { /* tamaño total, sin seguir symlinks *
 }
 
 static char *du_str(const char *path) { /* como du -sh */
-  double v = (double)dir_size(path);
+  struct stat st;
+  double v;
   const char *u;
   int k = 0;
   static const char *units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+  /* dir_size solo recorre directorios: un fichero (p. ej. un .hgn) se mide */
+  if (!lstat(path, &st) && S_ISREG(st.st_mode)) v = (double)st.st_size;
+  else v = (double)dir_size(path);
   while (v >= 1024 && k < 4) { v /= 1024; k++; }
   u = units[k];
   if (k == 0) return xasprintf("%.0f%s", v, u);
@@ -2517,51 +2521,130 @@ static void cmd_logs(const char *which) {
   free(name);
 }
 
-static void cmd_models_custom(void);
+static void list_halogen_models(void);
+static void cmd_models_custom(int with_halogen);
 static void cmd_models(int argc, char **argv);
 
 static void cmd_models(int argc, char **argv) {
-  /* como el script: gufo model list [args...] */
-  char **args = calloc((size_t)argc + 3, sizeof *args);
+  /* como el script: gufo model list [args...]; `models halogen` lista solo
+   * los checkpoints de halogen y `models gufo` omite esa seccion */
+  int only = 0; /* 0 = ambos, 1 = solo gufo, 2 = solo halogen */
+  char **args;
   int i, rc;
+  if (argc > 0 && !strcmp(argv[0], "gufo")) only = 1;
+  else if (argc > 0 && !strcmp(argv[0], "halogen")) only = 2;
+  if (only == 2) { list_halogen_models(); return; }
+  if (only == 1) { argc--; argv++; }
+  args = calloc((size_t)argc + 3, sizeof *args);
   args[0] = (char *)"model";
   args[1] = (char *)"list";
   for (i = 0; i < argc; i++) args[i + 2] = argv[i];
   rc = gufo_cli(argc + 2, args);
   free(args);
   if (rc != 0) exit(rc);
-  cmd_models_custom();
+  cmd_models_custom(only != 1);
 }
 
-static void cmd_models_custom(void) {
+/* halogen guarda sus checkpoints (.hgn y otros formatos) en su propio
+ * directorio, que puede ser distinto del de gufo */
+static void list_halogen_models(void) {
+  static const char *suffixes[] = {
+    ".hgn", ".gguf", ".safetensors", ".bin", ".pt", ".pth", NULL};
+  char *hd = halo_dir();
+  DIR *hdir = opendir(hd);
+  struct dirent *e;
+  printf("\nModelos de halogen (%s/):\n", hd);
+  if (hdir) {
+    while ((e = readdir(hdir)) != NULL) {
+      char *child;
+      struct stat st;
+      const char *dot;
+      int k, match = 0;
+      if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+      child = xasprintf("%s/%s", hd, e->d_name);
+      dot = strrchr(e->d_name, '.');
+      for (k = 0; dot && suffixes[k]; k++)
+        if (!strcasecmp(dot, suffixes[k])) { match = 1; break; }
+      if (match && !lstat(child, &st) && S_ISREG(st.st_mode))
+        printf("  %s  (%s)\n", e->d_name, du_str(child));
+      free(child);
+    }
+    closedir(hdir);
+  }
+  free(hd);
+}
+
+static void cmd_models_custom(int with_halogen) {
   DIR *dir = opendir(MODELS);
   struct dirent *e;
   printf("\nModelos propios (descargados a mano en %s/<id>/):\n", MODELS);
-  if (!dir) return;
-  while ((e = readdir(dir)) != NULL) {
-    static const char *skip_prefixes[] = {
-      "blobs", "downloads", "embeddinggemma", "qwen3-asr", "qwen3-tts",
-      "qwen3-reranker", "qwen-image", "minimax-h3", NULL};
-    char *child;
-    struct stat st;
-    int skip = 0, k;
-    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-    child = xasprintf("%s/%s", MODELS, e->d_name);
-    for (k = 0; skip_prefixes[k]; k++)
-      if (has_prefix(e->d_name, skip_prefixes[k])) { skip = 1; break; }
-    if (!skip && !lstat(child, &st) && S_ISDIR(st.st_mode) && !is_gufo_model(e->d_name))
-      printf("  %s  (%s)\n", e->d_name, du_str(child));
-    free(child);
+  if (dir) {
+    while ((e = readdir(dir)) != NULL) {
+      static const char *skip_prefixes[] = {
+        "blobs", "downloads", "embeddinggemma", "qwen3-asr", "qwen3-tts",
+        "qwen3-reranker", "qwen-image", "minimax-h3", NULL};
+      char *child;
+      struct stat st;
+      int skip = 0, k;
+      if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+      child = xasprintf("%s/%s", MODELS, e->d_name);
+      for (k = 0; skip_prefixes[k]; k++)
+        if (has_prefix(e->d_name, skip_prefixes[k])) { skip = 1; break; }
+      if (!skip && !lstat(child, &st) && S_ISDIR(st.st_mode) && !is_gufo_model(e->d_name))
+        printf("  %s  (%s)\n", e->d_name, du_str(child));
+      free(child);
+    }
+    closedir(dir);
   }
-  closedir(dir);
+  if (with_halogen) list_halogen_models();
 }
 
-static void cmd_models_custom(void);
-
-static void cmd_install(const char *id) {
+/* install: con gufo descarga del registro; con halogen prepara el modelo
+ * (copia el checkpoint a su directorio o registra el repo para que el propio
+ * servidor lo descargue en el primer up). Por defecto usa el motor activo;
+ * --gufo/--halogen lo fuerzan. */
+static void cmd_install(int argc, char **argv) {
   const char *args[3];
-  int rc;
-  if (!id || !*id) die_usage("install", "install <id>");
+  const char *id = NULL;
+  int halogen = engine_is_halogen(), i, rc;
+  for (i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--halogen")) halogen = 1;
+    else if (!strcmp(argv[i], "--gufo")) halogen = 0;
+    else if (!id) id = argv[i];
+    else die_usage("install", "install [--gufo|--halogen] <id>");
+  }
+  if (!id || !*id) die_usage("install", "install [--gufo|--halogen] <id>");
+  if (halogen) {
+    char *hd = halo_dir();
+    const char *base = strrchr(id, '/');
+    const char *name = base ? base + 1 : id;
+    if (looks_like_file(id)) {
+      char *dst = xasprintf("%s/%s", hd, name);
+      if (!strchr(id, '/')) {
+        /* solo un nombre: tiene que estar ya en el directorio de halogen */
+        if (!file_exists(dst))
+          die("no encuentro el checkpoint '%s' en %s", id, hd);
+      } else if (strcmp(id, dst) != 0) {
+        if (!file_exists(id))
+          die("no encuentro el checkpoint '%s'", id);
+        mkdir_p(hd);
+        if (run("cp -f '%s' '%s'", id, dst) != 0)
+          die("no puedo copiar %s a %s", id, dst);
+        printf("Checkpoint copiado: %s\n", dst);
+      }
+      set_halo_model(name);
+      printf("Activalo con: strix-serve up --halogen %s\n", name);
+      free(dst);
+    } else {
+      /* repo de Hugging Face: los pesos los baja el servidor de halogen */
+      set_halo_model(id);
+      printf("Modelo de halogen: %s\n", id);
+      printf("Los pesos se descargan en el primer arranque (~118 GiB):\n"
+             "  strix-serve up --halogen\n");
+    }
+    free(hd);
+    return;
+  }
   args[0] = "model";
   args[1] = "install";
   args[2] = id;
@@ -2575,6 +2658,26 @@ void ss_rmtree(const char *path);
 static void cmd_rm(const char *m) {
   char *path;
   if (!m || !*m) die_usage("rm", "rm <id>");
+  {
+    /* checkpoint de halogen: por motor activo o porque esta en su directorio */
+    char *hd = halo_dir();
+    char *cand = xasprintf("%s/%s", hd, m);
+    struct stat st;
+    if (engine_is_halogen() ||
+        (!lstat(cand, &st) && S_ISREG(st.st_mode))) {
+      char *act = halo_model();
+      if (!strcmp(m, act)) die("es el modelo activo de halogen");
+      if (!file_exists(cand)) die("'%s' no existe en %s", m, hd);
+      unlink(cand);
+      printf("Borrado: %s\n", cand);
+      free(act);
+      free(cand);
+      free(hd);
+      return;
+    }
+    free(cand);
+    free(hd);
+  }
   if (strcmp(m, model()) == 0) die("es el modelo activo");
   if (is_extra(m)) die("esta levantado: strix-serve remove %s", m);
   if (is_gufo_model(m)) {
@@ -3234,10 +3337,11 @@ static void usage(void) {
 "strix-serve chat on|off         encender/apagar el chat (Open WebUI)\n"
 "strix-serve lan on|off          publicar en la red local o solo en localhost\n"
 "strix-serve down | status | logs [gufo|litellm|webui|db]\n"
-"strix-serve models [--registry] listar modelos (oficiales y propios)\n"
-"strix-serve install <id>        descargar un modelo\n"
-"strix-serve use <id>            cambiar el modelo principal\n"
-"strix-serve rm <id>             borrar un modelo (oficial o propio)\n"
+"strix-serve models [gufo|halogen] listar modelos (oficiales, propios y de halogen)\n"
+"strix-serve install [--gufo|--halogen] <id>\n"
+"                                descargar (gufo) o preparar (halogen) un modelo\n"
+"strix-serve use <id>            cambiar el modelo principal (solo gufo)\n"
+"strix-serve rm <id>             borrar un modelo de gufo o checkpoint de halogen\n"
 "# Modelo propio (no viene de gufo model install):\n"
 "#   copia su .gguf a ~/gufo/models/<id>/ y usalo con use|add <id>\n"
 "strix-serve add <id> [contexto] levantar otro modelo a la vez\n"
@@ -3319,7 +3423,7 @@ int main(int argc, char **argv) {
   else if (!strcmp(cmd, "remove")) cmd_remove(argc > 2 ? argv[2] : NULL);
   else if (!strcmp(cmd, "logs")) cmd_logs(argc > 2 ? argv[2] : NULL);
   else if (!strcmp(cmd, "models")) { cmd_models(argc - 2, argv + 2); }
-  else if (!strcmp(cmd, "install")) cmd_install(argc > 2 ? argv[2] : NULL);
+  else if (!strcmp(cmd, "install")) cmd_install(argc - 2, argv + 2);
   else if (!strcmp(cmd, "use")) cmd_use(argc > 2 ? argv[2] : NULL);
   else if (!strcmp(cmd, "rm")) cmd_rm(argc > 2 ? argv[2] : NULL);
   else if (!strcmp(cmd, "share")) cmd_share(argc > 2 ? argv[2] : NULL);

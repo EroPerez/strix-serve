@@ -52,6 +52,7 @@ El ejemplo trae perfiles realistas para esta máquina: `qwen-coder`,
 ```sh
 strix-serve doctor                     # comprobaciones de Strix Halo
 strix-serve profiles                   # perfiles disponibles
+strix-serve models                     # modelos en disco (gufo y halogen)
 
 strix-serve up --profile qwen-coder    # arrancar desde un perfil
 strix-serve up gufo --model qwen27-q4 --ctx-size 131072 --port 8081
@@ -99,7 +100,7 @@ strix-serve/
 ├── config.example.toml       # ejemplo con perfiles Gufo/Halogen
 ├── README.md
 └── src/strix_serve/
-    ├── cli.py                # comandos typer: up down restart status logs doctor profiles
+    ├── cli.py                # comandos typer: up down restart status logs doctor profiles models
     ├── lifecycle.py          # orquestación, señales, lock, healthcheck
     ├── config.py             # config.toml (defaults, engines, profiles)
     ├── models.py             # dataclasses compartidas
@@ -129,7 +130,7 @@ models_dir = "~/gufo/models"
 runtime = "auto"
 
 [engines.halogen]
-models_dir = "~/halogen-models"     # motor con directorio propio
+models_dir = "~/.strix-serve/engines/halogen/models"     # motor con directorio propio
 models_readonly = false             # primer arranque descarga los pesos
 
 [profiles.qwen-coder]

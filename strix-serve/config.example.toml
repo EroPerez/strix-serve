@@ -53,7 +53,7 @@ binary = "halogen"
 command = []
 container_port = 8731                # el servidor escucha siempre en 8731
 devices = ["/dev/kfd", "/dev/dri", "/dev/accel/accel0"]
-models_dir = "~/halogen-models"      # directorio propio de Halogen
+models_dir = "~/.strix-serve/engines/halogen/models"      # directorio propio de Halogen
 models_mount = "/models"
 models_readonly = false              # el primer arranque descarga los pesos
 ready_paths = ["/health", "/v1/models"]
@@ -98,7 +98,7 @@ model_size_gib = 120.0
 env = { HALOGEN_NPU_MODELS = "decider-0.8b,qwen3-embedding-0.6b,qwen3-reranker-0.6b,qwen3guard-gen-0.6b,qwen3.5-2b" }
 
 [profiles.halogen-qwen27]
-# Checkpoint .hgn local (sin descarga): pon el fichero en ~/halogen-models
+# Checkpoint .hgn local (sin descarga): pon el fichero en ~/.strix-serve/engines/halogen/models
 engine = "halogen"
 model = "qwen38-27b-ht4.hgn"
 ctx = 131072

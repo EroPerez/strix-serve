@@ -143,7 +143,7 @@ After restarting the PC you have to run `strix-serve up`, unless you enable
 | Engine | Image | Weights | Notes |
 |---|---|---|---|
 | `gufo` | `ghcr.io/gufo-org/toolboxes/gufo-runtime:latest` | `.gguf` in `~/gufo/models` | the usual one; supports several instances |
-| `halogen` | `ghcr.io/peonist-ai/halogen-flash-server:0.23.9` | `.hgn` in `~/halogen-models` | Qwen3.8-Flash-Next and derivatives; **one process only** |
+| `halogen` | `ghcr.io/peonist-ai/halogen-flash-server:0.23.9` | `.hgn` in `~/.strix-serve/engines/halogen/models` | Qwen3.8-Flash-Next and derivatives; **one process only** |
 
 The active engine is stored in `state/engine`. `up` without a model repeats
 whichever was there; `up <model>` goes back to Gufo.
@@ -158,7 +158,7 @@ ports). It is gufo-stack's engine: models are installed with
 
 Closed image from peonist-ai with kernels written for gfx1151. The model is a
 Hugging Face repo (downloaded on the first start) or a `.hgn` you already have
-in `~/halogen-models`:
+in `~/.strix-serve/engines/halogen/models`:
 
     strix-serve up --halogen                                   # Flash-Next (downloads ~118 GiB)
     strix-serve up --halogen qwen38-27b-ht4.hgn                # local checkpoint
@@ -175,6 +175,9 @@ in `~/halogen-models`:
   embeddings, reranker, guard…) behind the same port. It requires the fabric
   clock held (the `halogen-fabric-clock` unit from the Halogen repo);
   `strix-serve doctor --npu` checks it.
+- The model is also prepared from the CLI: `strix-serve install --halogen <repo_or_hgn>`
+  copies a checkpoint to `~/.strix-serve/engines/halogen/models` (or registers it) and `rm` deletes it;
+  for a repo, the server itself downloads the weights on first start.
 - `use`, `add` and extra instances **do not exist** with Halogen.
 
 ### One engine at a time
@@ -195,6 +198,26 @@ to 4 GB (`CACHE_RAM_BYTES` variable).
 `gufo-stack` you started by hand), stops it and starts the engine you asked for.
 If another process has `/dev/kfd` open, it lists it and asks; without a terminal
 you need `--force`.
+
+### Which commands work with each engine
+
+| Command | Gufo | Halogen |
+|---|---|---|
+| `up`, `down`, `status`, `ps`, `logs`, `doctor`, `metrics` | yes | yes |
+| `models` | yes (registry + custom models) | yes (`.hgn` checkpoints) |
+| `install <id>` | downloads from the gufo registry | copies the `.hgn` or registers the repo |
+| `rm <id>` | deletes a Gufo model | deletes the Halogen checkpoint |
+| `use <id>` | yes | no (there is one model: `up --halogen`) |
+| `add` / `remove` (extra instances) | yes | no |
+| `gufo <command>` | yes | no (refuses while Halogen runs) |
+| `component`, `chat`, `lan`, `share`, `unshare`, `keys`, `autostart` | yes | yes (they belong to the stack, not the engine) |
+| `profiles` | yes | yes (each profile stores its engine) |
+
+`install` and `rm` use the active engine; `install --gufo` / `--halogen` forces one:
+
+    strix-serve install --halogen qwen38-27b-ht4.hgn   # copies to ~/.strix-serve/engines/halogen/models
+    strix-serve install --halogen peonist-ai/halogen-qwen3.8-flash-next
+    strix-serve rm qwen38-27b-ht4.hgn
 
 ## Optional components
 
@@ -237,9 +260,14 @@ exits 1 if there is any `[error]`.
 ## Models
 
     strix-serve models              # list (--registry includes extensions)
-    strix-serve install <id>        # download
+    strix-serve models halogen      # only Halogen's .hgn checkpoints
+    strix-serve install <id>        # download (Gufo) / prepare (Halogen)
     strix-serve use <id>            # change the main model (Gufo only)
-    strix-serve rm <id>             # delete from disk
+    strix-serve rm <id>             # delete from disk (model or checkpoint)
+
+With Halogen active (or with `--halogen`), `install` copies the checkpoint to
+`~/.strix-serve/engines/halogen/models` and selects it; for a Hugging Face repo it only registers it,
+because the server downloads the weights on the first `up`.
 
 In LiteLLM and in the chat, every Gufo model is called `gufo/<id>`, for example
 `gufo/qwen27-q4`; `up` registers them and confirms it. The chat connects to

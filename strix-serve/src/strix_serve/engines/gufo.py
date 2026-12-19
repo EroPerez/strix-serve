@@ -6,10 +6,40 @@ import json
 from pathlib import Path
 
 from strix_serve.engines.base import Engine, EngineError
-from strix_serve.models import LaunchSpec
+from strix_serve.models import LaunchSpec, ModelEntry
 from strix_serve.runtime import Plan
 
 GGUF = ".gguf"
+# entradas del directorio de modelos que no son modelos de texto
+# (los almacenes internos de gufo y las extensiones de voz/imagen/embedding)
+SKIP_PREFIXES = (
+    "blobs", "downloads", "embeddinggemma", "qwen3-asr", "qwen3-tts",
+    "qwen3-reranker", "qwen-image", "minimax-h3",
+)
+
+
+def _registry_ids(models_dir: Path) -> set[str]:
+    """ids registrados en installed.json (conjunto vacio si no se puede leer)."""
+    registry = models_dir / "installed.json"
+    if not registry.exists():
+        return set()
+    try:
+        data = json.loads(registry.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    items = None
+    if isinstance(data, dict):
+        items = data.get("models", data)
+    elif isinstance(data, list):
+        items = data
+    if isinstance(items, list):
+        return {
+            item["id"] for item in items
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        }
+    if isinstance(items, dict):
+        return set(items)
+    return set()
 
 
 def _find_gguf(directory: Path, mode: int) -> str | None:
@@ -59,6 +89,29 @@ def _find_gguf(directory: Path, mode: int) -> str | None:
 class GufoEngine(Engine):
     def _model_dir(self, spec: LaunchSpec) -> Path:
         return Path(spec.models_dir).expanduser() / spec.model
+
+    def list_models(self, models_dir: Path) -> list[ModelEntry]:
+        """Modelos en disco: carpetas de models_dir (menos las internas).
+
+        Los registrados en installed.json se marcan; el tamano es el del
+        directorio completo, como du -sh.
+        """
+        if not models_dir.is_dir():
+            return []
+        registered = _registry_ids(models_dir)
+        entries: list[ModelEntry] = []
+        for child in sorted(models_dir.iterdir()):
+            if not child.is_dir() or child.name.startswith(SKIP_PREFIXES):
+                continue
+            total = sum(p.stat().st_size for p in child.rglob("*") if p.is_file())
+            entries.append(
+                ModelEntry(
+                    child.name,
+                    total,
+                    "registrado" if child.name in registered else "",
+                )
+            )
+        return entries
 
     def _registered(self, spec: LaunchSpec) -> bool:
         """¿Gufo registra el modelo en su installed.json?"""

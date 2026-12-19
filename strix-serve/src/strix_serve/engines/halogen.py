@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from strix_serve.engines.base import Engine, EngineError
-from strix_serve.models import LaunchSpec
+from strix_serve.models import LaunchSpec, ModelEntry
 
 REPO_ENV = "HALOGEN_DOWNLOAD"
 FILE_ENV = "HALOGEN_CHECKPOINT"
@@ -32,6 +32,21 @@ def is_repo_id(model: str) -> bool:
 
 
 class HalogenEngine(Engine):
+    def list_models(self, models_dir: Path) -> list[ModelEntry]:
+        """Checkpoints (.hgn y otros formatos) presentes en models_dir."""
+        if not models_dir.is_dir():
+            return []
+        entries: list[ModelEntry] = []
+        for path in sorted(models_dir.rglob("*")):
+            if path.is_file() and path.name.lower().endswith(FILE_SUFFIXES):
+                entries.append(
+                    ModelEntry(
+                        str(path.relative_to(models_dir)),
+                        path.stat().st_size,
+                    )
+                )
+        return entries
+
     def resolve_model(self, spec: LaunchSpec, container: bool) -> str:
         # el valor viaja en el entorno, no en el comando
         return spec.model

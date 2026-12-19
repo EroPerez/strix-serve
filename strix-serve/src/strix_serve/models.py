@@ -98,6 +98,15 @@ class Config:
 
 
 @dataclass
+class ModelEntry:
+    """Modelo encontrado en disco (lo lista el comando models)."""
+
+    name: str  # id del modelo (gufo) o ruta relativa del fichero (halogen)
+    size_bytes: int = 0
+    detail: str = ""  # componentes detectados, registro, etc.
+
+
+@dataclass
 class LaunchSpec:
     """Especificacion resuelta de una instancia a levantar."""
 

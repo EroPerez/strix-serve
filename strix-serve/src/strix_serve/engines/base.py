@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from strix_serve.models import EngineConfig, LaunchSpec
+from strix_serve.models import EngineConfig, LaunchSpec, ModelEntry
 from strix_serve.runtime import Plan
 
 
@@ -48,6 +48,10 @@ class Engine(ABC):
     @abstractmethod
     def estimate_bytes(self, spec: LaunchSpec) -> int:
         """Tamano estimado del modelo en bytes (0 = desconocido)."""
+
+    def list_models(self, models_dir: Path) -> list[ModelEntry]:
+        """Modelos disponibles en disco (para el comando models)."""
+        return []
 
     def build_plan(self, spec: LaunchSpec, runtime_name: str) -> Plan:
         """Plan generico: comando + entorno + dispositivos."""

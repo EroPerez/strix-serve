@@ -8,7 +8,8 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from strix_serve.models import Check, Level
+from strix_serve.memory import fmt_bytes
+from strix_serve.models import Check, Level, ModelEntry
 
 console = Console()
 err_console = Console(stderr=True)
@@ -68,6 +69,16 @@ def checks_table(checks: list[Check]) -> Table:
 
 def print_checks(checks: list[Check]) -> None:
     console.print(checks_table(checks))
+
+
+def models_table(title: str, entries: list[ModelEntry]) -> Table:
+    table = Table(title=title)
+    table.add_column("modelo", style="bold")
+    table.add_column("tamano", justify="right")
+    table.add_column("notas", style="dim")
+    for entry in entries:
+        table.add_row(entry.name, fmt_bytes(entry.size_bytes), entry.detail)
+    return table
 
 
 def memory_table(rows: list[tuple[str, str]]) -> Table:

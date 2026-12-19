@@ -297,6 +297,40 @@ def cmd_profiles() -> None:
     raise typer.Exit(0)
 
 
+# ---------------------------------------------------------------- models
+@app.command("models")
+@_guard
+def cmd_models(
+    engine: Optional[str] = typer.Argument(
+        None, help="motor a listar: gufo | halogen (por defecto, todos)"
+    ),
+) -> None:
+    """Listar los modelos disponibles en disco de cada motor."""
+    from pathlib import Path
+
+    cfg = _load()
+    if engine and engine not in cfg.engines:
+        known = ", ".join(sorted(cfg.engines))
+        output.die(f"motor '{engine}' desconocido (disponibles: {known})")
+    found = 0
+    for name, engine_cfg in cfg.engines.items():
+        if engine and name != engine:
+            continue
+        directory = Path(
+            engine_cfg.models_dir or cfg.defaults.models_dir
+        ).expanduser()
+        entries = get_engine(engine_cfg).list_models(directory)
+        if entries:
+            output.info(f"{name}: {directory}")
+            output.console.print(output.models_table(f"modelos de {name}", entries))
+            found += len(entries)
+        else:
+            output.info(f"{name}: sin modelos en {directory}")
+    if not found:
+        output.info("ningun modelo encontrado")
+    raise typer.Exit(0)
+
+
 def main() -> None:
     try:
         app()

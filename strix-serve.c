@@ -932,21 +932,44 @@ static void engine_config(Buf *b, const char *engine) {
   free(path);
 }
 
+/* Opciones del generador: el entorno de la CLI prevalece sobre config.
+ * La ultima definicion en config prevalece sobre las anteriores. */
+static char *engine_option(const char *engine, const char *key) {
+  const char *env = getenv(key);
+  char *path, *value = NULL;
+  char **lines;
+  size_t len = strlen(key);
+  int n = 0, i;
+  if (env && *env) return xstrdup(env);
+  path = xasprintf("%s/engines/%s/config", ROOT, engine);
+  lines = read_lines(path, &n);
+  for (i = 0; i < n; i++) {
+    char *p = lines[i];
+    while (*p == ' ' || *p == '\t') p++;
+    if (!strncmp(p, key, len) && p[len] == '=') {
+      free(value);
+      value = xstrdup(p + len + 1);
+    }
+  }
+  free_lines(lines, n);
+  free(path);
+  return value;
+}
+
 /* genera la unidad de una instancia de Gufo; names es NULL-terminado */
 static void gufo_unit(const char *m, const char *unit, int port, long ctx,
                       const char *const *names) {
   char *dir = xasprintf("%s/%s", MODELS, m);
   char *w = weights_of(m);
   char *draft = NULL, *mm = NULL, *ap;
-  const char *crb = getenv("CACHE_RAM_BYTES");
-  const char *nodraft = getenv("NO_DRAFT");
+  char *crb = engine_option("gufo", "CACHE_RAM_BYTES");
+  char *nodraft = engine_option("gufo", "NO_DRAFT");
   char *path = unit_path(unit);
   Buf b, args;
   int i, n = 0, has_extras = 0, has_auto;
   if (!is_dir(dir)) die("el modelo '%s' no existe en %s", m, MODELS);
   while (names && names[n]) n++;
   if (n == 0) die("gufo_unit sin nombres");
-  if (!crb || !*crb) crb = "4294967296";
   {
     char **lines;
     int cnt = 0;
@@ -959,7 +982,8 @@ static void gufo_unit(const char *m, const char *unit, int port, long ctx,
   for (i = 0; i < n; i++)
     buf_add(&args, " --served-model-name %s", names[i]);
   /* con varias instancias, limitar la cache en RAM de cada una */
-  if (has_extras) buf_add(&args, " --cache-ram-bytes %s", crb);
+  if (has_extras) buf_add(&args, " --cache-ram-bytes %s",
+                          crb && *crb ? crb : "4294967296");
   if (!nodraft || !*nodraft) {
     draft = find_gguf(dir, 1);
     if (draft)
@@ -984,13 +1008,11 @@ static void gufo_unit(const char *m, const char *unit, int port, long ctx,
     "Ulimit=memlock=-1:-1\n"
     "Environment=GUFO_MODELS_DIR=/models\n"
     "Volume=%s:/models:z\n"
-    "Exec=%s\n"
-    "[Service]\n"
-    "Restart=on-failure\n"
-    "RestartSec=10\n"
-    "TimeoutStartSec=600\n",
+    "Exec=%s\n",
     m, unit, GUFO_IMG, bind_host(), port, MODELS, args.s);
   engine_config(&b, "gufo");
+  buf_add(&b, "[Service]\nRestart=on-failure\nRestartSec=10\n"
+              "TimeoutStartSec=600\n");
   ap = xasprintf("%s/autostart", HERE);
   has_auto = file_exists(ap);
   free(ap);
@@ -1001,6 +1023,8 @@ static void gufo_unit(const char *m, const char *unit, int port, long ctx,
   free(w);
   free(draft);
   free(mm);
+  free(crb);
+  free(nodraft);
   free(args.s);
   free(b.s);
 }
@@ -1531,6 +1555,7 @@ typedef struct {
   int halogen;     /* --halogen */
   int gufo;        /* --gufo */
   int npu;         /* --npu */
+  int has_npu;     /* NPU indicada por CLI o perfil */
   int port;        /* --port N */
   int force;       /* --force / --yes */
   int dry;         /* --dry-run: solo imprime lo que haria */
@@ -1587,7 +1612,10 @@ static void apply_profile(UpOpts *o) {
         o->ctx = parse_ctx(ctxs);
         o->has_ctx = 1;
       }
-      if (!o->npu && npus && npus[0] == '1') o->npu = 1;
+      if (!o->has_npu && npus && strcmp(npus, "-")) {
+        o->npu = npus[0] == '1';
+        o->has_npu = 1;
+      }
       if (!o->port && ports && strcmp(ports, "-")) o->port = atoi(ports);
     }
     free(line);
@@ -1874,7 +1902,7 @@ static void cmd_up_halogen(UpOpts *o, int argc, char **argv) {
     if (o->halo) set_halo_model(o->halo);
     if (o->has_ctx) set_ctx("halogen", o->ctx);
     if (o->port) set_port(o->port);
-    if (o->npu) set_npu(1);
+    if (o->has_npu) set_npu(o->npu);
     set_engine("halogen");
   }
 
@@ -2261,7 +2289,7 @@ static void cmd_up(int argc, char **argv) {
       o.has_ctx = 1;
     } else if (!strcmp(a, "--halogen")) o.halogen = 1;
     else if (!strcmp(a, "--gufo")) o.gufo = 1;
-    else if (!strcmp(a, "--npu")) o.npu = 1;
+    else if (!strcmp(a, "--npu")) { o.npu = 1; o.has_npu = 1; }
     else if (!strcmp(a, "--dry-run")) o.dry = 1;
     else if (!strcmp(a, "--force") || !strcmp(a, "-y") || !strcmp(a, "--yes"))
       o.force = 1;
@@ -3278,7 +3306,12 @@ static void cmd_doctor(int argc, char **argv) {
   }
   if (need > 0) {
     long long cap = mem_capacity();
-    if (cap >= need)
+    if (halogen) {
+      chk("aviso", "checkpoint/pesos estimados ~%lld GiB; RAM disponible ~%lld GiB, "
+                   "carve-out VRAM ~%lld GiB. La suma no garantiza RAM fijable "
+                   "ni espacio para KV; consulta el preflight de Halogen",
+          need >> 30, mem_available_kb() >> 20, vram >> 30);
+    } else if (cap >= need)
       chk("ok", "cabe: el modelo ocupa ~%lld GiB y la memoria visible es ~%lld GiB",
           need >> 30, cap >> 30);
     else {

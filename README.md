@@ -218,6 +218,12 @@ asignados a la GPU quedan unos 31 GB para el sistema, y
   no basten; el diario indica cuánto falta.
 - Parar otros programas que ocupen RAM.
 
+El tamaño del checkpoint y la VRAM reservada no bastan para saber si puede
+arrancar: Halogen también exige RAM disponible para fijar páginas y conservar
+su margen de seguridad. `doctor` muestra una estimación, no una garantía.
+Tras cambiar la BIOS, comprueba los valores efectivos de RAM, VRAM y GTT antes
+de aumentar contexto o pool.
+
 ### Un solo motor a la vez
 
 Con Halogen no se puede levantar más de un proceso a la vez: el servidor se
@@ -231,6 +237,11 @@ Con Gufo también hay un límite físico: Qwen4 35B + Qwen3.8 27B usan unos 69 d
 96 GB recién cargados, y crece con conversaciones largas. Un tercero tendría que
 ser pequeño. Con varias instancias, la caché en RAM de cada una se limita a
 4 GB (variable `CACHE_RAM_BYTES`).
+El generador lee `CACHE_RAM_BYTES` y `NO_DRAFT` de
+`engines/gufo/config`; una variable no vacía del entorno de la CLI prevalece
+para generar los argumentos. `NO_DRAFT` desactiva el draft con cualquier valor
+no vacío, incluido `0`. La limitación de caché solo se aplica con varias
+instancias. Las variables del archivo se inyectan también en el contenedor.
 
 `up` gestiona los conflictos solo: detecta quién tiene la GPU (también un
 `gufo-stack` levantado a mano), lo para y arranca el motor pedido. Si otro

@@ -96,9 +96,19 @@ fi
 if [ ! -f "$ORIGEN/strix-serve.exe" ]; then
   if command -v cosmocc >/dev/null 2>&1 && [ -f "$ORIGEN/strix-serve.c" ]; then
     ok "no hay binario; compilo con cosmocc (tarda un poco)"
-    cosmocc -O2 -o "$ORIGEN/strix-serve.exe" "$ORIGEN/strix-serve.c"
+    if command -v make >/dev/null 2>&1 && [ -f "$ORIGEN/Makefile" ]; then
+      make -C "$ORIGEN" strix-serve.exe
+    else
+      cosmocc -O2 -o "$ORIGEN/strix-serve.exe" "$ORIGEN/strix-serve.c"
+    fi
   else
-    fallo "no hay $ORIGEN/strix-serve.exe ni cosmocc para compilarlo"
+    ok "no hay binario ni cosmocc; descargo la ultima release de GitHub"
+    URL="https://github.com/EroPerez/strix-serve/releases/latest/download/strix-serve.exe"
+    if ! curl -fsSL -o "$ORIGEN/strix-serve.exe" "$URL"; then
+      rm -f "$ORIGEN/strix-serve.exe"
+      fallo "no se pudo descargar $URL; descarga la release o instala cosmocc"
+    fi
+    chmod +x "$ORIGEN/strix-serve.exe"
   fi
 fi
 

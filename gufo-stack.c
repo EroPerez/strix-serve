@@ -8,7 +8,7 @@
  * "build-once, run-anywhere": funciona en Linux, Windows y macOS sin
  * dependencias. Solo necesita podman, systemctl y curl en la maquina.
  *
- * Compilar:  cosmocc -o gufo-stack.exe gufo-stack.c
+ * Compilar:  make release   (o: cosmocc -O2 -o gufo-stack.exe gufo-stack.c)
  * Correr:    ./gufo-stack.exe help
  */
 

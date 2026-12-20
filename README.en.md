@@ -25,7 +25,9 @@ stack back up at the end), `--no-shell` (do not touch `~/.zshrc`) and `--yes`
 What it does:
 
 1. copies the binary to `~/.strix-serve/bin/strix-serve` (if there is no binary,
-   it compiles it with `cosmocc`);
+   it compiles it with `cosmocc` using `make release`; if `cosmocc` is not
+   available either, it downloads `strix-serve.exe` from the latest GitHub
+   release);
 2. creates the directory tree;
 3. **moves** any models you already have (`~/gufo/models`, `~/halogen-models`)
    into each engine's folder —they are moved, not linked: podman does not follow
@@ -37,6 +39,24 @@ What it does:
    runs `doctor`.
 
 You can re-run it whenever you like: anything already in place is not overwritten.
+
+### Build and run
+
+The binaries (`strix-serve.exe` and `gufo-stack.exe`) are not stored in the
+repo: they are built with `make` or downloaded from
+[GitHub Releases](https://github.com/EroPerez/strix-serve/releases). Building
+them requires the [Cosmopolitan](https://github.com/jart/cosmopolitan)
+toolchain (`cosmocc`) on the `PATH` (on this PC it is at
+`~/.local/opt/cosmocc/bin`):
+
+    make release          # builds strix-serve.exe and gufo-stack.exe with -O2
+    make run              # runs ./strix-serve.exe
+    make run ARGS="up"    # passes arguments to it
+    make clean            # removes the binaries and debug files
+
+When a `v*` tag is pushed, `.github/workflows/release.yml` builds both CLIs with
+`cosmocc 5.1.0` and attaches `strix-serve.exe` and `gufo-stack.exe` to that
+tag's release.
 
 ### Where everything lives
 
@@ -679,10 +699,12 @@ with `--dry-run`.
 | Path | Contents |
 |---|---|
 | `install.sh` | the installer: creates `~/.strix-serve`, moves the models, copies the state, installs the binary and brings the stack back up |
-| `strix-serve.c` | source of `strix-serve.exe`. Rebuild: `cosmocc -O2 -o strix-serve.exe strix-serve.c` (toolchain installed at `~/.local/opt/cosmocc`, on the PATH; download at <https://github.com/jart/cosmopolitan/releases>) |
-| `strix-serve.exe` | compiled binary; `install.sh` copies it to `~/.strix-serve/bin/strix-serve` |
+| `Makefile` | builds in release mode and runs: `make release`, `make run [ARGS=...]` and `make clean` |
+| `.github/workflows/release.yml` | when a `v*` tag is pushed, builds both CLIs with `cosmocc 5.1.0` and attaches `strix-serve.exe` and `gufo-stack.exe` to the release |
+| `strix-serve.c` | source of `strix-serve.exe`. Rebuild: `make release` (toolchain at `~/.local/opt/cosmocc/bin`, on the PATH; download at <https://github.com/jart/cosmopolitan/releases>) |
+| `strix-serve.exe` | compiled binary, untracked: built by `make release` or downloaded from GitHub Releases; `install.sh` copies it to `~/.strix-serve/bin/strix-serve` |
 | `strix-serve/` | Python prototype (behavioural reference, not maintained) |
-| `gufo-stack.exe`, `gufo-stack.c` | the original stack, with a single engine (see [gufo-stack](#gufo-stack-the-original)) |
+| `gufo-stack.c` | source of the original stack, with a single engine (see [gufo-stack](#gufo-stack-the-original)); its binary `gufo-stack.exe` is built by `make release` or downloaded from GitHub Releases |
 | `tools/gguf_fix_dims.py` | patches the header of GGUF files with 4D tensors (see [custom models](#custom-models-not-installed-with-strix-serve-install)) |
 | `tools/ttm-config` | configures the TTM/GTT limit (`status`, `set <GiB>`, `clear`, `--dry-run`) and persists it in the boot entries (see [GPU memory](#gpu-memory-ttmgtt)) |
 | `completion.zsh` | zsh completion (gufo-stack and strix-serve) |

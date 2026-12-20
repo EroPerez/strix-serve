@@ -21,6 +21,9 @@ halo-model
 components
 profiles
 .unit
+# Binarios compilados: se generan con `make release` y se publican en GitHub Releases
+*.exe
+*.com
 # Depuracion de cosmocc
 *.elf
 *.com.dbg

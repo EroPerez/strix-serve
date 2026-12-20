@@ -1434,7 +1434,7 @@ static void cmd_use(const char *m) {
     free(p);
   }
   write_units();
-  run("podman restart stack-gufo stack-litellm >/dev/null 2>&1 || true");
+  run("systemctl --user restart stack-gufo stack-litellm");
   printf("Cargando %s...\n", m);
   if (!wait_url("http://127.0.0.1:8080/ready", 600)) {
     char *p;
@@ -1443,7 +1443,7 @@ static void cmd_use(const char *m) {
     write_file(STATE, p);
     free(p);
     write_units();
-    run("podman restart stack-gufo stack-litellm >/dev/null 2>&1 || true");
+    run("systemctl --user restart stack-gufo stack-litellm");
     exit(1);
   }
   printf("Activo: %s\n", m);
@@ -1457,7 +1457,7 @@ static void reload(void) { /* regenera y reinicia solo lo que cambio */
   after = read_file(xasprintf("%s/stack-gufo.container", UNITS));
   if ((before == NULL) != (after == NULL) ||
       (before && after && strcmp(before, after) != 0)) {
-    run("podman restart stack-gufo >/dev/null 2>&1 || true");
+    run("systemctl --user restart stack-gufo");
     if (!wait_url("http://127.0.0.1:8080/ready", 600))
       die("el modelo principal no arranco: gufo-stack logs gufo");
   }
@@ -1827,7 +1827,7 @@ static void cmd_lan(const char *what) {
   write_units();
   if (strcmp(state_of("stack-gufo"), "activo") == 0) {
     printf("Reiniciando stack-gufo (vuelve a cargar el modelo)...\n");
-    run("podman restart stack-gufo >/dev/null 2>&1 || true");
+    run("systemctl --user restart stack-gufo");
     if (!wait_url("http://127.0.0.1:8080/ready", 600))
       die("Gufo no arranco: gufo-stack logs gufo");
     running = 1;

@@ -1030,7 +1030,7 @@ static void halogen_unit(long ctx_force) {
     "Network=stack.network\n"
     /* /health responde cuando el servidor de la API esta listo; python3 esta
      * en la imagen, curl puede que no */
-    "HealthCheckCmd=python3 -c 'import urllib.request as u;"
+    "HealthCmd=python3 -c 'import urllib.request as u;"
     "u.urlopen(\"http://127.0.0.1:8731/health\", timeout=5)'\n"
     "PublishPort=%s:%d:8731\n"
     "UserNS=keep-id:uid=1000,gid=1000\n"
@@ -1041,6 +1041,8 @@ static void halogen_unit(long ctx_force) {
     /* --ipc=host: en Fedora con SELinux es lo que permite mapear /dev/kfd */
     "PodmanArgs=--ipc=host\n"
     "Volume=%s:/models:z\n"
+    /* Con keep-id HOME puede ser / y Xet no puede crear /.cache. */
+    "Environment=HF_HOME=/models/.cache/huggingface\n"
     "Environment=HALOGEN_CTX=%ld\n",
     m, HALOGEN_IMG, bind_host(), port, dir, ctx);
   if (looks_like_file(m)) {
@@ -1294,7 +1296,8 @@ static void write_units(void) {
     }
     free_lines(lines, n);
   }
-  run("systemctl --user daemon-reload");
+  if (run("systemctl --user daemon-reload"))
+    die("no se pudo recargar systemd de usuario");
   free(db_env);
   free(ll_env);
   free(web_env);
@@ -1817,6 +1820,44 @@ static void print_dry(const char *what, const char *model_id, long ctx) {
 
 /* ------------------------------------------------------------- up: halogen */
 
+static void restart_engine(void) {
+  if (run("systemctl --user restart stack-gufo")) {
+    run("journalctl --user -u stack-gufo.service -n 15 --no-pager >&2");
+    die("fallo stack-gufo; revisa Quadlet: %s/stack-gufo.container", UNITS);
+  }
+}
+
+static void start_halogen(const char *url) {
+  char *dir = halo_dir();
+  time_t start, next;
+  fflush(stdout);
+  if (run("podman image exists '%s'", HALOGEN_IMG)) {
+    fprintf(stderr, "Descargando imagen %s...\n", HALOGEN_IMG);
+    if (run("podman pull '%s'", HALOGEN_IMG))
+      die("fallo la descarga de la imagen %s", HALOGEN_IMG);
+  }
+  restart_engine();
+  fprintf(stderr, "Esperando a Halogen. Logs en vivo: strix-serve logs halogen\n");
+  start = next = time(NULL);
+  while (time(NULL) - start < 3600) {
+    if (run("systemctl --user is-active --quiet stack-gufo")) {
+      run("journalctl --user -u stack-gufo.service -n 25 --no-pager >&2");
+      die("Halogen se detuvo durante el arranque: strix-serve logs halogen");
+    }
+    if (!run("curl -sf -m 3 '%s' >/dev/null 2>&1", url)) {
+      free(dir);
+      return;
+    }
+    if (time(NULL) >= next) {
+      fprintf(stderr, "Halogen: %lds esperando | total en %s: %.2f GiB\n",
+              (long)(time(NULL) - start), dir, dir_size(dir) / 1073741824.0);
+      next = time(NULL) + 10;
+    }
+    sleep_s(3);
+  }
+  die("Halogen no respondio en una hora: strix-serve logs halogen");
+}
+
 static void cmd_up_halogen(UpOpts *o, int argc, char **argv) {
   char *url, *m;
   long ctx;
@@ -1879,10 +1920,7 @@ static void cmd_up_halogen(UpOpts *o, int argc, char **argv) {
   write_units();
   printf("Levantando halogen (ctx %ld%s)...\n", ctx,
          npu_on() ? ", con NPU" : "");
-  printf("Si los pesos no estan en %s, los descarga (~118 GiB) y tarda.\n",
-         halo_dir());
-  run("podman restart stack-gufo >/dev/null 2>&1 || true");
-  if (!wait_url(url, 3600)) die("Halogen no arranco: strix-serve logs gufo");
+  start_halogen(url);
   free(url);
   if (!discover_served())
     printf("Aviso: no pude leer /v1/models; LiteLLM usara un nombre supuesto.\n");
@@ -2291,7 +2329,7 @@ static void reload(void) { /* regenera y reinicia solo lo que cambio */
   after = read_file(xasprintf("%s/stack-gufo.container", UNITS));
   if ((before == NULL) != (after == NULL) ||
       (before && after && strcmp(before, after) != 0)) {
-    run("podman restart stack-gufo >/dev/null 2>&1 || true");
+    restart_engine();
     url = ready_url();
     if (!wait_url(url, 600)) {
       free(url);
@@ -2513,8 +2551,13 @@ static void cmd_status(void) {
 }
 
 static void cmd_logs(const char *which) {
+  if (which && !strcmp(which, "halogen")) {
+    if (run("journalctl --user -u stack-gufo.service -n 100 -f --no-pager"))
+      die("no se pudo consultar el diario de stack-gufo");
+    return;
+  }
   /* el contenedor del motor se llama stack-gufo con los dos motores */
-  char *name = !which || !*which || !strcmp(which, "halogen")
+  char *name = !which || !*which
                    ? xstrdup("stack-gufo")
                    : xasprintf("stack-%s", which);
   run("podman logs -f --tail 100 '%s'", name);
@@ -2793,7 +2836,7 @@ static void cmd_lan(const char *what) {
   if (strcmp(state_of("stack-gufo"), "activo") == 0) {
     char *url;
     printf("Reiniciando stack-gufo (vuelve a cargar el modelo)...\n");
-    run("podman restart stack-gufo >/dev/null 2>&1 || true");
+    restart_engine();
     url = ready_url();
     if (!wait_url(url, 600)) {
       free(url);
@@ -3336,7 +3379,7 @@ static void usage(void) {
 "                                perfiles de arranque (nombre motor modelo ...)\n"
 "strix-serve chat on|off         encender/apagar el chat (Open WebUI)\n"
 "strix-serve lan on|off          publicar en la red local o solo en localhost\n"
-"strix-serve down | status | logs [gufo|litellm|webui|db]\n"
+"strix-serve down | status | logs [gufo|halogen|litellm|webui|db]\n"
 "strix-serve models [gufo|halogen] listar modelos (oficiales, propios y de halogen)\n"
 "strix-serve install [--gufo|--halogen] <id>\n"
 "                                descargar (gufo) o preparar (halogen) un modelo\n"

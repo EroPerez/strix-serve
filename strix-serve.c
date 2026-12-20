@@ -2592,8 +2592,25 @@ static void cmd_down(void) {
   list_running();
 }
 
+/* URL del tunel activo, leida de sus registros sin ejecutar el texto ni
+ * esperar a que aparezca una URL nueva. Solo acepta trycloudflare.com. */
+static char *current_tunnel_url(void) {
+  FILE *f;
+  char buf[512];
+  char *url = NULL;
+  if (!comp_on("tunnel")) return NULL;
+  if (run("podman inspect -f '{{.State.Running}}' stack-tunnel 2>/dev/null | grep -qx true"))
+    return NULL;
+  f = popen("podman logs --tail 100 stack-tunnel 2>&1", "r");
+  if (!f) return NULL;
+  while (!url && fgets(buf, sizeof buf, f)) url = extract_tunnel_url(buf);
+  pclose(f);
+  return url;
+}
+
 static void cmd_status(void) {
   char *e = engine();
+  char *tunnel_url;
   int halogen = engine_is_halogen();
   printf("Motor: %s%s | puerto %d | API http://127.0.0.1:%d/v1\n", e,
          halogen && npu_on() ? " (con NPU)" : "", bind_port(), bind_port());
@@ -2608,6 +2625,11 @@ static void cmd_status(void) {
          comp_on("webui") && chat_on() ? "on" : "off",
          comp_on("db") ? "on" : "off",
          comp_on("tunnel") ? "on" : "off");
+  tunnel_url = current_tunnel_url();
+  if (tunnel_url) printf("URL del tunel: %s\n", tunnel_url);
+  else if (comp_on("tunnel"))
+    printf("URL del tunel: no disponible (buscala con: strix-serve logs tunnel)\n");
+  free(tunnel_url);
   free(e);
   run("podman ps --filter name=stack- --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'");
   printf("\n");
@@ -3449,7 +3471,8 @@ static void usage(void) {
 "                                perfiles de arranque (nombre motor modelo ...)\n"
 "strix-serve chat on|off         encender/apagar el chat (Open WebUI)\n"
 "strix-serve lan on|off          publicar en la red local o solo en localhost\n"
-"strix-serve down | status | logs [gufo|halogen|litellm|webui|db]\n"
+"strix-serve down | status | logs [gufo|halogen|litellm|webui|db|tunnel]\n"
+"strix-serve status              muestra tambien la URL del tunel activo\n"
 "strix-serve models [gufo|halogen] listar modelos (oficiales, propios y de halogen)\n"
 "strix-serve install [--gufo|--halogen] <id>\n"
 "                                descargar (gufo) o preparar (halogen) un modelo\n"

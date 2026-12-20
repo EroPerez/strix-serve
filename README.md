@@ -308,6 +308,12 @@ Además del motor, el stack son cuatro piezas; cualquiera se apaga:
 Apagar `litellm` desactiva también el chat (no tiene adónde apuntar). Lo que se
 apaga deja de escribirse como unit, así que no arranca con `autostart`.
 
+`status` muestra la URL pública del túnel rápido activo leyendo sus registros.
+Solo acepta dominios `trycloudflare.com`, no ejecuta los registros ni espera a
+que aparezca una URL nueva. Con un túnel con nombre administrado en Cloudflare,
+la URL depende de la configuración del panel y puede no aparecer aquí. Si el
+túnel está encendido pero aún no hay URL disponible, lo indica sin fallar.
+
 ## Perfiles
 
 Preajustes de arranque (motor, modelo, contexto, NPU y puerto):

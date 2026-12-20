@@ -296,6 +296,12 @@ Besides the engine, the stack is four pieces; any of them can be turned off:
 Turning `litellm` off also disables the chat (it has nowhere to point). What you
 turn off stops being written as a unit, so it does not start with `autostart`.
 
+`status` displays the public URL of an active quick tunnel by reading its logs.
+It accepts only `trycloudflare.com` domains, does not execute log text or wait
+for a new URL. For a named tunnel managed in Cloudflare, the URL depends on the
+dashboard configuration and may not appear here. If the tunnel is enabled but
+no URL is available yet, status reports that without failing.
+
 ## Profiles
 
 Startup presets (engine, model, context, NPU and port):

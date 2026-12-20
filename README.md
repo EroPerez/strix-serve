@@ -588,6 +588,25 @@ Páginas = GiB × 262144 (páginas de 4 KiB):
 Después del cambio en este equipo: 124,43 GB visibles, 1024M de VRAM, 102400M
 de GTT y sin avisos de `deprecated`, `unusual` ni `Capping GTT`.
 
+### Aviso de `gufo diagnose`
+
+Gufo avisa si el GTT está por debajo de `RAM visible − 4 GiB`. Con 1 GB en BIOS
+y 128 GB son unos 120,43 GiB; el aviso propone
+`amdgpu.gttsize=123322 ttm.pages_limit=31570432`. No hace falta `amdgpu.gttsize`
+(está deprecado y solo añade avisos del kernel): basta `ttm.pages_limit`.
+
+Con 100 GiB el aviso aparece a propósito, porque quedan ~24 GB para el SO. Si
+hace falta un techo mayor (modelos de más de 100 GiB):
+
+    ttm-config --dry-run set 120.431884765625 --force
+    sudo ttm-config set 120.431884765625 --force
+    sudo reboot
+
+Eso deja `ttm.pages_limit=31570496` (`RAM − 4 GiB`, el 96,8 % de la RAM visible,
+por eso exige `--force`) y solo ~4 GB de margen para el sistema. Un valor
+intermedio de 112 GiB (`29360128`) deja ~12 GB, pero el aviso de Gufo sigue
+saliendo porque su umbral es 120,43 GiB.
+
 ## Problemas
 
     strix-serve logs                # el motor (gufo o halogen)

@@ -108,7 +108,7 @@ _strix_serve() {
 
   case $words[2] in
     up)      compadd -- ${installed:|words}
-             (( CURRENT == 3 )) && compadd -- all --halogen --gufo --npu --port \
+             (( CURRENT == 3 )) && compadd -- all gufo halogen --halogen --gufo --npu --port \
                --profile --halo-model --ctx -c --chat --no-chat --dry-run --force ;;
     use|add) (( CURRENT == 3 )) && compadd -- $installed ;;
     rm)      (( CURRENT == 3 )) && compadd -- $installed ;;

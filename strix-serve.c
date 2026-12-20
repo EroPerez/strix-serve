@@ -1543,7 +1543,9 @@ static void usage_up(void) {
   puts(
     "Uso: strix-serve up [modelo...] [-c contexto] [opciones]\n"
     "     strix-serve up --halogen [repo_o_fichero] [opciones]\n"
+    "     strix-serve up gufo|halogen [modelo] [opciones]\n"
     "\n"
+    "  gufo, halogen     cambia de motor y repite el ultimo modelo que uso\n"
     "  -c, --ctx <t>     contexto (32k, 128k, 262144)\n"
     "  --halogen         motor halogen (Qwen3.8-Flash-Next y derivados)\n"
     "  --gufo            motor gufo (el que trae gufo-stack)\n"
@@ -2221,9 +2223,28 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv) {
 
 /* up [modelo...] [-c contexto] [--profile ...]; el motor por defecto es
  * gufo y --halogen (o un perfil que lo diga) cambia a halogen */
+/* el principal de la ultima vez y sus instancias extra, si siguen instalados */
+static char **last_gufo_models(int *n) {
+  char **lines, **out, *m = model();
+  int nl = 0, i;
+  lines = read_lines(EXTRA, &nl);
+  out = calloc((size_t)nl + 2, sizeof *out);
+  *n = 0;
+  if (*m && is_dir(xasprintf("%s/%s", MODELS, m))) out[(*n)++] = xstrdup(m);
+  for (i = 0; *n && i < nl; i++) {
+    char *sp = strchr(lines[i], ' ');
+    if (sp) *sp = 0;
+    if (*lines[i] && is_dir(xasprintf("%s/%s", MODELS, lines[i])))
+      out[(*n)++] = xstrdup(lines[i]);
+  }
+  free_lines(lines, nl);
+  free(m);
+  return out;
+}
+
 static void cmd_up(int argc, char **argv) {
   UpOpts o;
-  int i, gufo_argc;
+  int i, gufo_argc, restore = 0;
   char *uno[1];
   char **gufo_argv;
   char **pos = calloc((size_t)argc + 1, sizeof *pos);
@@ -2267,6 +2288,15 @@ static void cmd_up(int argc, char **argv) {
       pos[npos++] = xstrdup(a);
     }
   }
+  /* `up gufo` / `up halogen`: cambia de motor y repite su ultimo modelo */
+  if (npos && (!strcmp(pos[0], "gufo") || !strcmp(pos[0], "halogen"))) {
+    int h = !strcmp(pos[0], "halogen");
+    if (h ? o.gufo : o.halogen) die("has pedido dos motores distintos");
+    if (h) o.halogen = 1;
+    else o.gufo = restore = 1;
+    free(pos[0]);
+    memmove(pos, pos + 1, (size_t)--npos * sizeof *pos);
+  }
   apply_profile(&o);
   /* un perfil puede traer el modelo: si no se dio ninguno, ese es */
   gufo_argc = npos;
@@ -2276,6 +2306,8 @@ static void cmd_up(int argc, char **argv) {
     gufo_argv = uno;
     gufo_argc = 1;
   }
+  /* sin modelo anterior instalado queda el menu */
+  if (gufo_argc == 0 && restore) gufo_argv = last_gufo_models(&gufo_argc);
   if (o.halogen || (!o.gufo && gufo_argc == 0 && engine_is_halogen()))
     cmd_up_halogen(&o, npos, pos);
   else
@@ -3367,6 +3399,7 @@ static void usage(void) {
   puts(
 "strix-serve                     elegir modelos, contexto y chat (o: up all | <id>[:128k]...)\n"
 "strix-serve up -c 64k <id>...   mismo contexto para todos\n"
+"strix-serve up gufo|halogen     cambiar de motor con su ultimo modelo\n"
 "strix-serve up --halogen [repo_o_hgn]\n"
 "                                usar halogen (Qwen3.8-Flash-Next en Strix Halo)\n"
 "  opciones de up: --profile <n> --port <n> --npu --chat/--no-chat\n"
@@ -3386,7 +3419,7 @@ static void usage(void) {
 "strix-serve use <id>            cambiar el modelo principal (solo gufo)\n"
 "strix-serve rm <id>             borrar un modelo de gufo o checkpoint de halogen\n"
 "# Modelo propio (no viene de gufo model install):\n"
-"#   copia su .gguf a ~/gufo/models/<id>/ y usalo con use|add <id>\n"
+"#   copia su .gguf a ~/.strix-serve/engines/gufo/models/<id>/ y usalo con use|add <id>\n"
 "strix-serve add <id> [contexto] levantar otro modelo a la vez\n"
 "strix-serve remove <id>         detener una instancia adicional\n"
 "strix-serve ps                  modelos elegidos y su estado\n"

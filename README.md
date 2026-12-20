@@ -118,11 +118,14 @@ Entonces `strix-serve <Tab>` propone los comandos, y `strix-serve use <Tab>`,
     strix-serve status       # qué está corriendo
     strix-serve down         # detener todo (los datos se conservan)
 
-`up` sin argumentos repite lo de la última vez. Con Gufo activo abre además el
-menú de modelos:
+`up` sin argumentos usa el motor activo: con Halogen repite su último modelo y
+con Gufo abre el menú de modelos. `up gufo` y `up halogen` cambian de motor y
+recuperan sin menú el último modelo de ese motor:
 
     strix-serve up                        # menú interactivo
     strix-serve up all                    # todos, sin preguntar
+    strix-serve up gufo                   # Gufo con su último modelo
+    strix-serve up halogen                # Halogen con su último modelo
     strix-serve up qwen4-35b-a3b-q4 qwen27-q4   # esos; el primero es el principal
 
 En el menú, escribe los números separados por espacio (el primero es el
@@ -143,11 +146,23 @@ Tras reiniciar el PC hay que ejecutar `strix-serve up`, salvo que actives
 
 | Motor | Imagen | Pesos | Notas |
 |---|---|---|---|
-| `gufo` | `ghcr.io/gufo-org/toolboxes/gufo-runtime:latest` | `.gguf` en `~/gufo/models` | el de siempre; admite varias instancias |
+| `gufo` | `ghcr.io/gufo-org/toolboxes/gufo-runtime:latest` | `.gguf` en `~/.strix-serve/engines/gufo/models` | el de siempre; admite varias instancias |
 | `halogen` | `ghcr.io/peonist-ai/halogen-flash-server:0.23.9` | `.hgn` en `~/.strix-serve/engines/halogen/models` | Qwen3.8-Flash-Next y derivados; **un solo proceso** |
 
 El motor activo se guarda en `state/engine`. `up` sin modelo repite el que
 hubiera; `up <modelo>` vuelve a Gufo.
+
+### Cambiar de motor
+
+    strix-serve up gufo                     # último modelo de Gufo
+    strix-serve up gufo qwen27-q4           # Gufo con otro modelo
+    strix-serve up halogen                  # último modelo de Halogen
+    strix-serve up halogen <repo_o_hgn>     # igual que up --halogen <repo_o_hgn>
+
+`up gufo` recupera el modelo principal y las instancias extra que sigan
+registradas. Al pasar a Halogen las extras se descartan, así que a la vuelta
+solo se recupera el principal. Si ese modelo ya no está instalado, abre el
+menú. `up --gufo`, sin modelo, abre siempre el menú.
 
 ### Gufo
 
@@ -166,7 +181,12 @@ tengas en `~/.strix-serve/engines/halogen/models`:
     strix-serve up --halogen peonist-ai/halogen-qwen4-35b-a3b-ht4
     strix-serve up --halogen --npu                             # + modelos pequeños en la NPU
 
-- La primera vez tarda: descarga los pesos y luego carga ~68 GiB en RAM.
+- La primera vez tarda: descarga la imagen y los pesos, y luego los carga en
+  memoria (~68 GiB fijados en el caso de Flash-Next).
+- `up` muestra el tiempo de espera y el tamaño total de la carpeta de modelos, e
+  informa si el servicio falla. `strix-serve logs halogen` sigue el diario del
+  servicio, con el avance de la descarga.
+- La caché de Hugging Face va en `models/.cache/huggingface` (`HF_HOME`).
 - Halogen escucha en 8731 dentro del contenedor y se publica en el puerto del
   stack (8080), así que LiteLLM y el chat no se enteran del cambio.
 - El nombre con que aparece en la API es el que reporta el propio servidor
@@ -180,6 +200,23 @@ tengas en `~/.strix-serve/engines/halogen/models`:
   copia un checkpoint a `~/.strix-serve/engines/halogen/models` (o lo registra) y `rm` lo borra; con
   un repo, los pesos los descarga el propio servidor en el primer arranque.
 - `use`, `add` y las instancias adicionales **no existen** con Halogen.
+
+#### Memoria
+
+Halogen necesita RAM del sistema aunque sobre VRAM reservada a la GPU. Con 96 GB
+asignados a la GPU quedan unos 31 GB para el sistema, y
+`halogen-qwen4-35b-a3b-ht4` no llegó a cargar:
+`checkpoint: refusing to pin`. Opciones:
+
+- Reservar menos VRAM en la BIOS (por ejemplo 64 GB en lugar de 96).
+- Pedir menos memoria en `~/.strix-serve/engines/halogen/config`:
+
+      HALOGEN_MAX_TOK=16384
+      HALOGEN_KV_POOL_POSITIONS=262144
+
+  El pool no puede ser menor que un contexto. Puede que estos dos ajustes solos
+  no basten; el diario indica cuánto falta.
+- Parar otros programas que ocupen RAM.
 
 ### Un solo motor a la vez
 
@@ -291,7 +328,7 @@ Para Qwen3.8-Flash-Next y derivados (`.hgn`) está Halogen, no Gufo.
 ### Modelos propios (no vienen de `strix-serve install`)
 
 Cualquier GGUF se puede usar aunque Gufo no lo registre: créate una carpeta en
-`~/gufo/models/<id>/`, copia ahí el `.gguf` de pesos (si viene dividido en
+`~/.strix-serve/engines/gufo/models/<id>/`, copia ahí el `.gguf` de pesos (si viene dividido en
 varias partes, cópialas todas; sin dflash ni mmproj) y usa `strix-serve use <id>`
 o `strix-serve add <id>` como con cualquier otro. `strix-serve models` los lista
 aparte y `strix-serve rm <id>` borra la carpeta.
@@ -327,12 +364,12 @@ Uso (un fichero por invocación; en un GGUF dividido, una vez por parte):
 
     # 1. Prueba en seco: no escribe nada; muestra los tensores recortados,
     #    los ndim nuevos y el desplazamiento (shift) que aplicaría
-    python3 tools/gguf_fix_dims.py ~/gufo/models/<id>/<archivo>.gguf
+    python3 tools/gguf_fix_dims.py ~/.strix-serve/engines/gufo/models/<id>/<archivo>.gguf
 
     # 2. Aplicar: reescribe solo la cabecera, in-place, y guarda la
     #    original en <archivo>.gguf.hdr.bak (si ya existe, no lo pisa)
-    python3 tools/gguf_fix_dims.py --apply ~/gufo/models/<id>/<archivo>.gguf
-    python3 tools/gguf_fix_dims.py --apply ~/gufo/models/<id>/<archivo>-00002-of-00002.gguf
+    python3 tools/gguf_fix_dims.py --apply ~/.strix-serve/engines/gufo/models/<id>/<archivo>.gguf
+    python3 tools/gguf_fix_dims.py --apply ~/.strix-serve/engines/gufo/models/<id>/<archivo>-00002-of-00002.gguf
 
 - `--force` salta el aviso de offsets fuera de la sección de datos (fichero
   truncado de prueba); en un GGUF completo no debería hacer falta.
@@ -377,7 +414,7 @@ general o comparar modelos.
 
     strix-serve gufo <comando>   # cualquier comando de gufo, con GPU
 
-Ejecuta `gufo` dentro del contenedor con acceso a la GPU y a `~/gufo/models`
+Ejecuta `gufo` dentro del contenedor con acceso a la GPU y a los modelos de Gufo
 (montado en `/models`); funciona con comandos interactivos (`chat`, `prompt`)
 y con los que no expone el stack: `diagnose`, `bench`, `eval`, `transcribe`,
 `speak`, `decide`, `video`, `extension`, `model clean`…
@@ -475,8 +512,14 @@ y configura allí el destino `http://stack-webui:8080` (chat) o `http://stack-li
     strix-serve logs                # el motor (gufo o halogen)
     strix-serve logs gufo           # también: litellm, webui, db, tunnel
     strix-serve logs gufo-qwen27-q4 # una instancia adicional
+    strix-serve logs halogen        # diario del servicio (sigue aunque el contenedor muera)
 
 - *Puerto 8080 ocupado:* no ejecutes a mano `podman run … gufo serve` con el stack arrancado.
+- *Halogen se reinicia una y otra vez:* mira `strix-serve logs halogen`; si dice
+  `refusing to pin`, falta RAM (ver [Memoria](#memoria)). `strix-serve down` lo para.
+- *`Unit stack-gufo.service not found`:* Quadlet rechazó la unidad. Este comando
+  dice por qué:
+  `/usr/lib/systemd/system-generators/podman-system-generator --user --dryrun`
 - *Un modelo no carga:* `use` vuelve al anterior y `add` retira la instancia nueva.
 - *Gufo no ve la GPU:* `sudo setsebool -P container_use_devices true` permite que los
   contenedores usen dispositivos (afecta a **todos** los contenedores del PC).
@@ -487,7 +530,7 @@ y configura allí el destino `http://stack-webui:8080` (chat) o `http://stack-li
 
 ## Probado en
 
-Pruebas hechas el 16, 17 y 18 de diciembre de 2026.
+Pruebas hechas entre el 16 y el 20 de diciembre de 2026.
 
 | Componente | Versión o dato |
 |---|---|
@@ -496,7 +539,7 @@ Pruebas hechas el 16, 17 y 18 de diciembre de 2026.
 | Memoria | 96 GB asignados a la GPU en BIOS; unos 31 GB para el sistema |
 | Podman | 6.2.1 (rootless, `crun`) |
 | Gufo | 0.43.0 (imagen de contenedor, ROCm 10.1.0) |
-| Halogen | imagen 0.23.9 (no probada: la primera vez descarga ~118 GiB) |
+| Halogen | imagen 0.23.9: descarga probada con `qwen4-35b-a3b-ht4`; no cargó por falta de RAM |
 | Otros | zsh 5.9.2, OpenCode 2.5.1, linux-firmware 20261124 |
 | SELinux | Enforcing, `container_use_devices` activado |
 
@@ -531,7 +574,9 @@ envío de imágenes, herramientas de OpenCode y conversaciones que llenen el con
 
 `strix-serve` sí se probó de punta a punta con Gufo (`up`, `down`, `status`, `ps`,
 `metrics`, `doctor`, `component`, `profiles` y peticiones directas y a través de
-LiteLLM). Halogen solo con `--dry-run` y `doctor`.
+LiteLLM). De Halogen se probó la generación del servicio y la descarga de imagen
+y pesos; no la carga del modelo ni la API. `up gufo` y `up halogen` solo se han
+probado con `--dry-run`.
 
 ## Archivos
 

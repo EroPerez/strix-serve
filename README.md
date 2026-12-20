@@ -51,6 +51,11 @@ compilarlos hace falta la toolchain de
     make run              # ejecuta ./strix-serve.exe
     make run ARGS="up"    # le pasa argumentos
     make clean            # borra los binarios y los ficheros de depuracion
+    strix-serve version   # version embebida (tambien --version o -V)
+
+`make release` embebe `git describe --tags --always --dirty` en el binario; la
+release de GitHub usa el nombre del tag (`v1.3.0`). `strix-serve version` no
+crea directorios ni consulta la red.
 
 Al subir un tag `v*`, `.github/workflows/release.yml` compila ambos CLI con
 `cosmocc 5.1.0` y adjunta `strix-serve.exe` y `gufo-stack.exe` a la release de

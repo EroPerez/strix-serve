@@ -6,6 +6,7 @@
 
 COSMOCC ?= cosmocc
 CFLAGS ?= -O2
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo desconocida)
 CLIS := strix-serve.exe gufo-stack.exe
 
 .PHONY: all release build run clean
@@ -18,7 +19,7 @@ build: release
 	@command -v $(COSMOCC) >/dev/null 2>&1 || { \
 		echo "Error: falta cosmocc; instala la toolchain de Cosmopolitan y ponla en el PATH" >&2; \
 		echo "  https://github.com/jart/cosmopolitan/releases" >&2; exit 1; }
-	$(COSMOCC) $(CFLAGS) -o $@ $<
+	$(COSMOCC) $(CFLAGS) -DSTRIX_SERVE_VERSION='"$(VERSION)"' -o $@ $<
 
 run: strix-serve.exe
 	./strix-serve.exe $(ARGS)

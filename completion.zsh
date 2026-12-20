@@ -79,7 +79,7 @@ _strix_serve() {
     cmds=(
       'up:elegir y levantar modelos (o --halogen)'
       'down:detener todo'
-      'status:motor, contenedores y modelos'
+      'status:motor, contenedores, modelos y URL del tunel'
       'ps:modelos levantados y puertos'
       'metrics:tok/s, KV y drafter por instancia'
       'doctor:comprobaciones de la maquina'

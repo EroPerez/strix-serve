@@ -204,11 +204,14 @@ tengas en `~/.strix-serve/engines/halogen/models`:
 #### Memoria
 
 Halogen necesita RAM del sistema aunque sobre VRAM reservada a la GPU. Con 96 GB
-asignados a la GPU quedan unos 31 GB para el sistema, y
+asignados a la GPU quedaban unos 31 GB para el sistema, y
 `halogen-qwen4-35b-a3b-ht4` no llegó a cargar:
-`checkpoint: refusing to pin`. Opciones:
+`checkpoint: refusing to pin`. Con la configuración actual (1 GB en BIOS y
+100 GiB de GTT, ver [Memoria de la GPU](#memoria-de-la-gpu-ttmgtt)) hay unos
+124 GB visibles. Opciones:
 
-- Reservar menos VRAM en la BIOS (por ejemplo 64 GB en lugar de 96).
+- Reservar menos VRAM en la BIOS o aplicar la configuración de
+  [Memoria de la GPU](#memoria-de-la-gpu-ttmgtt).
 - Pedir menos memoria en `~/.strix-serve/engines/halogen/config`:
 
       HALOGEN_MAX_TOK=16384
@@ -518,6 +521,92 @@ host. `strix-serve ps` muestra la columna RED LOCAL con esas direcciones.
 Dominio propio: crea un túnel en Cloudflare, pon su token en `TUNNEL_TOKEN=` en `.env`
 y configura allí el destino `http://stack-webui:8080` (chat) o `http://stack-litellm:4000` (API).
 
+## Memoria de la GPU (TTM/GTT)
+
+En Strix Halo la RAM es unificada. Si la BIOS reserva mucha VRAM dedicada
+(*UMA Frame Buffer Size*), el sistema operativo ve menos RAM y el kernel recorta
+el GTT: con 96 GB en BIOS, Linux solo veía 30,96 GB y el GTT quedaba en 31,7 GB.
+Los parámetros `ttm.pages_limit=...` y `amdgpu.gttsize=...` de guías antiguas
+estaban pensados para 128 GB visibles y el kernel los ignoraba en parte.
+
+La configuración recomendada es dejar la reserva de BIOS al mínimo (0,5–1 GB) y
+limitar con TTM la memoria que la GPU puede mapear; ese límite no reserva
+memoria, se asigna bajo demanda.
+
+### Paquetes necesarios (Fedora)
+
+Para usar `amd-ttm` (opcional; `tools/ttm-config` no lo necesita):
+
+    sudo dnf install -y python3-devel systemd-devel pipx
+    pipx install amd-debug-tools
+
+`python3-devel` aporta `Python.h` y `systemd-devel` la cabecera de libsystemd que
+usa `cysystemd` al compilarse desde el código fuente (sin rueda precompilada).
+En Debian/Ubuntu son `python3-dev` y `libsystemd-dev`; el paquete de `pipx` es
+`pipx`.
+
+### Ajuste
+
+1. En la BIOS, `Advanced → GFX Configuration → UMA Frame Buffer Size` al mínimo
+   (0,5 GB o 1 GB). Guardar y arrancar.
+2. Instalar el script y fijar el límite (en este PC, 100 GiB):
+
+       sudo install -m 755 tools/ttm-config /usr/local/bin/ttm-config
+       ttm-config                  # estado actual
+       ttm-config --dry-run set 100
+       sudo ttm-config set 100     # escribe ttm.pages_limit y ttm.page_pool_size
+       sudo reboot
+
+`ttm-config` actualiza todas las entradas de arranque con `grubby` (más
+`/etc/default/grub` y `/etc/kernel/cmdline`), elimina el obsoleto
+`amdgpu.gttsize`, hace copia en `/etc/ttm-config-backups/` y no permite superar
+el 90 % de la RAM visible salvo con `--force`. `sudo ttm-config clear` vuelve al
+valor por defecto del kernel (50 % de la RAM visible).
+
+Equivalente manual:
+
+    sudo grubby --update-kernel=ALL --remove-args="amdgpu.gttsize ttm.pages_limit ttm.page_pool_size"
+    sudo grubby --update-kernel=ALL --args="ttm.pages_limit=26214400 ttm.page_pool_size=26214400"
+
+Páginas = GiB × 262144 (páginas de 4 KiB):
+
+| GTT | `pages_limit` | RAM visible con 128 GB (BIOS 1 GB) | Margen para el SO |
+|---:|---:|---:|---:|
+| 96 GiB | `25165824` | 124,4 GB | ~28 GB |
+| 100 GiB | `26214400` | 124,4 GB | ~24 GB |
+| 112 GiB | `29360128` | 124,4 GB | ~12 GB |
+| 120 GiB | `31457280` | 124,4 GB | ~4 GB |
+
+### Comprobar
+
+    ttm-config status
+    amd-ttm
+    free -h
+    cat /sys/class/drm/card*/device/mem_info_gtt_total
+    journalctl -k -b | grep -E 'VRAM|GTT|Capping'
+
+Después del cambio en este equipo: 124,43 GB visibles, 1024M de VRAM, 102400M
+de GTT y sin avisos de `deprecated`, `unusual` ni `Capping GTT`.
+
+### Aviso de `gufo diagnose`
+
+Gufo avisa si el GTT está por debajo de `RAM visible − 4 GiB`. Con 1 GB en BIOS
+y 128 GB son unos 120,43 GiB; el aviso propone
+`amdgpu.gttsize=123322 ttm.pages_limit=31570432`. No hace falta `amdgpu.gttsize`
+(está deprecado y solo añade avisos del kernel): basta `ttm.pages_limit`.
+
+Con 100 GiB el aviso aparece a propósito, porque quedan ~24 GB para el SO. Si
+hace falta un techo mayor (modelos de más de 100 GiB):
+
+    ttm-config --dry-run set 120.431884765625 --force
+    sudo ttm-config set 120.431884765625 --force
+    sudo reboot
+
+Eso deja `ttm.pages_limit=31570496` (`RAM − 4 GiB`, el 96,8 % de la RAM visible,
+por eso exige `--force`) y solo ~4 GB de margen para el sistema. Un valor
+intermedio de 112 GiB (`29360128`) deja ~12 GB, pero el aviso de Gufo sigue
+saliendo porque su umbral es 120,43 GiB.
+
 ## Problemas
 
     strix-serve logs                # el motor (gufo o halogen)
@@ -538,6 +627,8 @@ y configura allí el destino `http://stack-webui:8080` (chat) o `http://stack-li
   `strix-serve doctor --npu` dice qué.
 - *La GPU "sigue ocupada" tras un `down`:* dale unos segundos; si persiste, mira
   `strix-serve doctor` y `podman ps`.
+- *`gufo diagnose` avisa de límite GTT bajo:* aplica la configuración de
+  [Memoria de la GPU (TTM/GTT)](#memoria-de-la-gpu-ttmgtt).
 
 ## Probado en
 
@@ -547,7 +638,7 @@ Pruebas hechas entre el 16 y el 20 de diciembre de 2026.
 |---|---|
 | Sistema | Fedora Linux 45 (Workstation), kernel 7.3.9-300.fc45.x86_64 |
 | CPU / GPU | AMD Ryzen AI Max+ 395, Radeon 8060S (gfx1151) |
-| Memoria | 96 GB asignados a la GPU en BIOS; unos 31 GB para el sistema |
+| Memoria | 128 GB LPDDR5X; durante las pruebas, 96 GB en BIOS y ~31 GB para el sistema; después, 1 GB en BIOS + 100 GiB de GTT (ver [Memoria de la GPU](#memoria-de-la-gpu-ttmgtt)) |
 | Podman | 6.2.1 (rootless, `crun`) |
 | Gufo | 0.43.0 (imagen de contenedor, ROCm 10.1.0) |
 | Halogen | imagen 0.23.9: descarga probada con `qwen4-35b-a3b-ht4`; no cargó por falta de RAM |
@@ -563,7 +654,8 @@ Pruebas hechas entre el 16 y el 20 de diciembre de 2026.
   El stack no se ha probado con ese ajuste desactivado.
 
 `gufo diagnose` dio el equipo como compatible, con dos avisos: límite GTT bajo
-(no se cambió) y NPU no accesible (no se usa).
+y NPU no accesible (no se usa). El límite GTT se corrigió después con
+`tools/ttm-config` (ver [Memoria de la GPU](#memoria-de-la-gpu-ttmgtt)).
 
 ### Resultados
 
@@ -599,6 +691,7 @@ probado con `--dry-run`.
 | `strix-serve/` | prototipo en Python (referencia de comportamiento, sin mantener) |
 | `gufo-stack.exe`, `gufo-stack.c` | el stack original, con un solo motor (ver [gufo-stack](#gufo-stack-el-original)) |
 | `tools/gguf_fix_dims.py` | parchea la cabecera de GGUF con tensores 4D (ver [modelos propios](#modelos-propios-no-vienen-de-strix-serve-install)) |
+| `tools/ttm-config` | configura el límite TTM/GTT (`status`, `set <GiB>`, `clear`, `--dry-run`) y lo persiste en las entradas de arranque (ver [Memoria de la GPU](#memoria-de-la-gpu-ttmgtt)) |
 | `completion.zsh` | autocompletado de zsh (gufo-stack y strix-serve) |
 | `~/.strix-serve/bin/` | el binario instalado y el autocompletado |
 | `~/.strix-serve/state/` | estado y secretos: `.env`, `litellm.yaml`, `db.env`, `litellm.env`, `webui.env`, `model`, `extra`, `contexts`, `chat`, `lan`, `autostart`, `engine`, `port`, `npu`, `served`, `halo-model`, `components`, `profiles` |

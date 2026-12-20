@@ -1,0 +1,431 @@
+#!/usr/bin/env bash
+# ttm-config — Gestiona el límite TTM/GTT de la GPU AMD (Strix Halo / APUs AMD)
+#
+# Uso:
+#   ttm-config                    Muestra el estado actual (alias: status)
+#   sudo ttm-config set <GiB>     Fija el límite TTM/GTT a <GiB> (p.ej. 100)
+#   sudo ttm-config set 100 --force   Igual, pero permite superar el 90 % de la RAM visible
+#   sudo ttm-config clear         Quita los ajustes y vuelve a los valores por defecto
+#   ttm-config --dry-run set 100  Muestra lo que haría sin ejecutarlo
+#
+# Los cambios se aplican a todas las entradas de arranque (grubby) y se persisten
+# en /etc/default/grub y /etc/kernel/cmdline. Requieren reinicio.
+
+set -euo pipefail
+
+GRUB_DEFAULT="/etc/default/grub"
+KERNEL_CMDLINE="/etc/kernel/cmdline"
+MODPROBE_CONF="/etc/modprobe.d/ttm.conf"
+BACKUP_DIR="/etc/ttm-config-backups"
+PAGES_PER_GIB=262144                 # 1 GiB / 4 KiB
+MAX_PERCENT=90
+OLD_TOKENS=("amdgpu.gttsize" "ttm.pages_limit" "ttm.page_pool_size")
+
+DRY_RUN=0
+FORCE=0
+
+# Colores solo si es una terminal
+if [[ -t 1 ]]; then
+  C_OK=$'\e[32m'; C_WARN=$'\e[33m'; C_ERR=$'\e[31m'; C_INFO=$'\e[36m'; C_OFF=$'\e[0m'
+else
+  C_OK=""; C_WARN=""; C_ERR=""; C_INFO=""; C_OFF=""
+fi
+ok()   { echo "${C_OK}✔${C_OFF} $*"; }
+warn() { echo "${C_WARN}⚠${C_OFF} $*"; }
+err()  { echo "${C_ERR}✘${C_OFF} $*" >&2; }
+info() { echo "${C_INFO}ℹ${C_OFF} $*"; }
+
+usage() {
+  cat <<'EOF'
+ttm-config — límite TTM/GTT para GPU AMD integrada (Strix Halo / APU)
+
+Uso:
+  ttm-config [status]                Muestra el estado actual
+  ttm-config --dry-run set <GiB>     Simula el cambio sin aplicarlo
+  sudo ttm-config set <GiB>          Fija ttm.pages_limit y ttm.page_pool_size a <GiB>
+  sudo ttm-config set <GiB> --force  Permite superar el 90 % de la RAM visible
+  sudo ttm-config clear              Quita los parámetros TTM/GTT (valores del kernel)
+  ttm-config --help                  Muestra esta ayuda
+
+Ejemplos:
+  sudo ttm-config set 100    # 100 GiB de GTT (ram visible ~124 GB -> 24 GB para el SO)
+  sudo ttm-config set 112    # 112 GiB (poco margen para el SO)
+  sudo ttm-config clear      # vuelve al valor por defecto (50 % de la RAM visible)
+
+Notas:
+  - 1 GiB = 262144 páginas de 4 KiB. El valor se guarda como páginas en la cmdline.
+  - Para aprovechar más RAM, pon la memoria dedicada de la GPU (UMA Frame Buffer Size)
+    al mínimo en la BIOS. Si está en 96 GiB, Linux solo ve ~31 GiB y el GTT se recorta.
+  - amdgpu.gttsize está deprecado: este script lo elimina.
+  - Copias de seguridad en /etc/ttm-config-backups/
+EOF
+}
+
+require_root() {
+  if [[ $EUID -ne 0 ]]; then
+    err "Se necesita root. Ejecuta el comando con sudo."
+    exit 1
+  fi
+}
+
+run() {
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "[dry-run] $*"
+  else
+    "$@"
+  fi
+}
+
+get_mem_gib() {
+  awk '/^MemTotal:/ {printf "%.2f", $2 / 1048576}' /proc/meminfo
+}
+
+get_mem_bytes() {
+  awk '/^MemTotal:/ {printf "%.0f", $2 * 1024}' /proc/meminfo
+}
+
+# Devuelve la ruta del primer card con mem_info_vram_total
+get_drm_dir() {
+  local f
+  for f in /sys/class/drm/card*/device/mem_info_vram_total; do
+    [[ -r "$f" ]] && { dirname "$f"; return 0; }
+  done
+  return 1
+}
+
+bytes_to_gib() {
+  awk -v b="$1" 'BEGIN { printf "%.2f", b / 1073741824 }'
+}
+
+get_current_pages() {
+  cat /sys/module/ttm/parameters/pages_limit 2>/dev/null || echo 0
+}
+
+get_persistent_pages() {
+  local f
+  for f in "$GRUB_DEFAULT" "$KERNEL_CMDLINE"; do
+    [[ -r "$f" ]] || continue
+    local p
+    p=$(grep -oE 'ttm\.pages_limit=[0-9]+' "$f" 2>/dev/null | head -n1 | cut -d= -f2 || true)
+    [[ -n "$p" ]] && { echo "$p"; return 0; }
+  done
+  echo ""
+}
+
+status() {
+  local mem_gib mem_bytes pages cur_gib persistent vram_dir vram_bytes gtt_bytes
+  local vram_used_bytes gtt_used_bytes
+
+  mem_gib=$(get_mem_gib)
+  mem_bytes=$(get_mem_bytes)
+  pages=$(get_current_pages)
+  cur_gib=$(awk -v p="$pages" 'BEGIN { printf "%.2f", p / 262144 }')
+  persistent=$(get_persistent_pages)
+
+  echo "===== Estado TTM/GTT ====="
+  echo "RAM visible (MemTotal):     ${mem_gib} GiB"
+  echo "Límite TTM actual:          ${pages} páginas (${cur_gib} GiB)"
+
+  if vram_dir=$(get_drm_dir); then
+    vram_bytes=$(cat "$vram_dir/mem_info_vram_total")
+    gtt_bytes=$(cat "$vram_dir/mem_info_gtt_total")
+    vram_used_bytes=$(cat "$vram_dir/mem_info_vram_used" 2>/dev/null || echo 0)
+    gtt_used_bytes=$(cat "$vram_dir/mem_info_gtt_used" 2>/dev/null || echo 0)
+    echo "VRAM dedicada (BIOS):       $(bytes_to_gib "$vram_bytes") GiB (usados: $(bytes_to_gib "$vram_used_bytes") GiB)"
+    echo "GTT disponible (kernel):    $(bytes_to_gib "$gtt_bytes") GiB (usados: $(bytes_to_gib "$gtt_used_bytes") GiB)"
+  fi
+
+  echo
+  echo "Parámetros persistentes (próximo arranque):"
+  if [[ -n "$persistent" ]]; then
+    echo "  ttm.pages_limit=$(get_persistent_pages) ($(awk -v p="$persistent" 'BEGIN { printf "%.2f", p / 262144 }') GiB)"
+  else
+    echo "  (sin ttm.pages_limit; valor por defecto del kernel = 50 % de la RAM visible)"
+  fi
+  if [[ -f "$GRUB_DEFAULT" ]]; then
+    echo -n "  /etc/default/grub: "
+    grep -E '^GRUB_CMDLINE_LINUX' "$GRUB_DEFAULT" | sed 's/^/    /' || echo "(sin GRUB_CMDLINE_LINUX)"
+  fi
+  if [[ -f "$KERNEL_CMDLINE" ]]; then
+    echo "  /etc/kernel/cmdline:"
+    sed 's/^/    /' "$KERNEL_CMDLINE"
+  fi
+
+  echo
+  # Avisos
+  if grep -q 'amdgpu\.gttsize' /proc/cmdline 2>/dev/null; then
+    warn "amdgpu.gttsize está en la cmdline actual (deprecado). Ejecuta: sudo ttm-config set <GiB>"
+  fi
+  if [[ -n "$persistent" && "$persistent" != "$pages" ]]; then
+    warn "Cambio pendiente: el valor persistente ($persistent) difiere del actual ($pages). Reinicia."
+  fi
+  if [[ "$pages" -gt 0 ]] && awk -v p="$pages" -v m="$mem_gib" 'BEGIN { exit !(p/262144 > m*0.95) }'; then
+    warn "El límite TTM supera el 95 % de la RAM visible; el kernel podría recortar el GTT."
+  fi
+
+  if vram_dir=$(get_drm_dir); then
+    vram_bytes=$(cat "$vram_dir/mem_info_vram_total")
+    if awk -v v="$vram_bytes" 'BEGIN { exit !(v > 8*1073741824) }'; then
+      warn "VRAM dedicada en BIOS > 8 GiB. Para más RAM total, baja UMA Frame Buffer Size al mínimo."
+    fi
+  fi
+
+  if grep -q 'Capping GTT' <(journalctl -k -b --no-pager 2>/dev/null || true); then
+    warn "El kernel recortó el GTT en este arranque (GTT limitado por RAM visible)."
+  fi
+}
+
+backup_files() {
+  local stamp f
+  stamp="$(date +%F-%H%M%S)-$$"
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "[dry-run] mkdir -p $BACKUP_DIR && copiar $GRUB_DEFAULT ${KERNEL_CMDLINE} $MODPROBE_CONF"
+    return 0
+  fi
+  mkdir -p "$BACKUP_DIR"
+  chmod 700 "$BACKUP_DIR"
+  for f in "$GRUB_DEFAULT" "$KERNEL_CMDLINE" "$MODPROBE_CONF"; do
+    if [[ -f "$f" ]]; then
+      cp -a "$f" "$BACKUP_DIR/$(basename "$f").$stamp.bak"
+    fi
+  done
+  echo "Copias de seguridad en $BACKUP_DIR/*.$stamp.bak"
+}
+
+edit_cmdline_files() {
+  # $1 = cadena con los nuevos parámetros (puede ser vacía para clear)
+  local new_args="$1"
+  python3 - "$GRUB_DEFAULT" "$KERNEL_CMDLINE" "$new_args" <<'PY'
+import re, sys, pathlib
+
+grub, kcmd, new_args = sys.argv[1], sys.argv[2], sys.argv[3]
+new_tokens = new_args.split() if new_args else []
+pat = re.compile(r'(?<!\S)(?:amdgpu\.gttsize|ttm\.pages_limit|ttm\.page_pool_size)(?:=\S+)?(?!\S)')
+
+def clean_tokens(tokens):
+    return [t for t in tokens if not pat.fullmatch(t)]
+
+def dedupe_append(tokens, extra):
+    out = list(tokens)
+    for tok in extra:
+        key = tok.split('=', 1)[0]
+        out = [t for t in out if t.split('=', 1)[0] != key]
+        out.append(tok)
+    return out
+
+def update_file(path, is_grub):
+    p = pathlib.Path(path)
+    if not p.exists():
+        return
+    lines = p.read_text().splitlines(keepends=True)
+    changed = False
+    out = []
+    for line in lines:
+        if is_grub:
+            m = re.match(r'^(\s*GRUB_CMDLINE_LINUX(?:_DEFAULT)?=")(.*)("\s*(?:#.*)?\r?\n?)$', line)
+            if not m:
+                out.append(line)
+                continue
+            prefix, content, suffix = m.groups()
+            tokens = clean_tokens(content.split())
+            tokens = dedupe_append(tokens, new_tokens)
+            new_line = prefix + ' '.join(tokens) + suffix
+            changed |= (new_line != line)
+            out.append(new_line)
+        else:
+            stripped = line.strip()
+            if not stripped or stripped.startswith('#'):
+                out.append(line)
+                continue
+            tokens = clean_tokens(stripped.split())
+            tokens = dedupe_append(tokens, new_tokens)
+            new_line = ' '.join(tokens) + '\n'
+            changed |= (new_line != line)
+            out.append(new_line)
+    if changed:
+        p.write_text(''.join(out))
+        print(f"  actualizado: {path}")
+
+update_file(grub, True)
+update_file(kcmd, False)
+
+# Persistencia alternativa: en algunos sistemas solo existe /etc/kernel/cmdline
+if pathlib.Path(grub).exists():
+    pass
+PY
+}
+
+remove_modprobe_conf() {
+  if [[ -f "$MODPROBE_CONF" ]]; then
+    if [[ $DRY_RUN -eq 1 ]]; then
+      echo "[dry-run] rm -f $MODPROBE_CONF"
+    else
+      rm -f "$MODPROBE_CONF"
+      echo "  eliminado: $MODPROBE_CONF (evita conflictos con la cmdline)"
+    fi
+  fi
+}
+
+apply_grubby_or_fallback() {
+  local new_args="$1" old_arg_list="${OLD_TOKENS[*]}"
+  if command -v grubby >/dev/null 2>&1; then
+    if [[ $DRY_RUN -eq 1 ]]; then
+      echo "[dry-run] grubby --update-kernel=ALL --remove-args=\"$old_arg_list\""
+      [[ -n "$new_args" ]] && echo "[dry-run] grubby --update-kernel=ALL --args=\"$new_args\""
+      return 0
+    fi
+    grubby --update-kernel=ALL --remove-args="$old_arg_list"
+    if [[ -n "$new_args" ]]; then
+      grubby --update-kernel=ALL --args="$new_args"
+    fi
+    return 0
+  fi
+
+  # Fallback para sistemas sin grubby
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "[dry-run] editar $GRUB_DEFAULT, $KERNEL_CMDLINE y regenerar grub"
+    return 0
+  fi
+  if command -v update-grub >/dev/null 2>&1; then
+    update-grub
+  elif command -v grub2-mkconfig >/dev/null 2>&1; then
+    [[ -f /boot/grub2/grub.cfg ]] && grub2-mkconfig -o /boot/grub2/grub.cfg
+  elif command -v grub-mkconfig >/dev/null 2>&1; then
+    [[ -f /boot/grub/grub.cfg ]] && grub-mkconfig -o /boot/grub/grub.cfg
+  fi
+}
+
+apply_config() {
+  local new_args="$1"
+  [[ $DRY_RUN -eq 1 ]] || require_root
+  backup_files
+  remove_modprobe_conf
+  info "Aplicando parámetros de arranque: ${new_args:-<sin parámetros TTM>}"
+  apply_grubby_or_fallback "$new_args"
+  info "Persistiendo en $GRUB_DEFAULT y $KERNEL_CMDLINE"
+  if [[ $DRY_RUN -eq 1 ]]; then
+    python3 - "$GRUB_DEFAULT" "$KERNEL_CMDLINE" "$new_args" <<'PY'
+# En dry-run solo mostramos el resultado previsto sin escribir
+import re, sys, pathlib
+grub, kcmd, new_args = sys.argv[1], sys.argv[2], sys.argv[3]
+new_tokens = new_args.split() if new_args else []
+pat = re.compile(r'(?<!\S)(?:amdgpu\.gttsize|ttm\.pages_limit|ttm\.page_pool_size)(?:=\S+)?(?!\S)')
+for path, is_grub in ((grub, True), (kcmd, False)):
+    p = pathlib.Path(path)
+    if not p.exists():
+        continue
+    print(f"  [dry-run] resultado previsto en {path}:")
+    for line in p.read_text().splitlines():
+        if is_grub:
+            m = re.match(r'^(\s*GRUB_CMDLINE_LINUX(?:_DEFAULT)?=")(.*)("\s*)$', line)
+            if m:
+                toks = [t for t in m.group(2).split() if not pat.fullmatch(t)]
+                for tok in new_tokens:
+                    key = tok.split('=', 1)[0]
+                    toks = [t for t in toks if t.split('=', 1)[0] != key]
+                    toks.append(tok)
+                print("    " + m.group(1) + ' '.join(toks) + m.group(3))
+                continue
+        elif line.strip():
+            toks = [t for t in line.split() if not pat.fullmatch(t)]
+            for tok in new_tokens:
+                key = tok.split('=', 1)[0]
+                toks = [t for t in toks if t.split('=', 1)[0] != key]
+                toks.append(tok)
+            print("    " + ' '.join(toks))
+            continue
+        print("    " + line)
+PY
+  else
+    edit_cmdline_files "$new_args"
+  fi
+}
+
+cmd_set() {
+  local gib="${1:-}"
+  [[ -n "$gib" ]] || { err "Falta el valor en GiB. Uso: ttm-config set <GiB>"; exit 1; }
+  if ! awk -v g="$gib" 'BEGIN { exit !(g ~ /^[0-9]+(\.[0-9]+)?$/ && g > 0) }'; then
+    err "Valor inválido: '$gib'. Debe ser un número positivo en GiB (ej: 100 o 96.5)."
+    exit 1
+  fi
+
+  local pages mem_gib mem_bytes target_bytes pct
+  pages=$(awk -v g="$gib" 'BEGIN { printf "%.0f", g * 262144 }')
+  mem_gib=$(get_mem_gib)
+  mem_bytes=$(get_mem_bytes)
+  target_bytes=$(awk -v p="$pages" 'BEGIN { printf "%.0f", p * 4096 }')
+
+  if awk -v t="$target_bytes" -v m="$mem_bytes" 'BEGIN { exit !(t > m) }'; then
+    err "${gib} GiB supera la RAM visible (${mem_gib} GiB)."
+    err "Si tu BIOS tiene mucha VRAM dedicada, bájala (UMA Frame Buffer Size) al mínimo."
+    exit 1
+  fi
+
+  pct=$(awk -v t="$target_bytes" -v m="$mem_bytes" 'BEGIN { printf "%.1f", t * 100 / m }')
+  if awk -v p="$pct" 'BEGIN { exit !(p > 90) }' && [[ $FORCE -ne 1 ]]; then
+    err "${gib} GiB es el ${pct} % de la RAM visible (${mem_gib} GiB), por encima del ${MAX_PERCENT} % recomendado."
+    err "Deja margen para el SO o repite con --force si estás seguro."
+    exit 1
+  fi
+
+  local new_args="ttm.pages_limit=${pages} ttm.page_pool_size=${pages}"
+  info "Objetivo: ${gib} GiB -> ${pages} páginas (${pct} % de la RAM visible de ${mem_gib} GiB)"
+  apply_config "$new_args"
+
+  if [[ $DRY_RUN -eq 0 ]]; then
+    echo
+    ok "Configuración aplicada. Reinicia para que surta efecto."
+    echo "   Verificación tras reiniciar: ttm-config status"
+  fi
+}
+
+cmd_clear() {
+  info "Eliminando ttm.pages_limit, ttm.page_pool_size y amdgpu.gttsize de todas las entradas..."
+  apply_config ""
+  if [[ $DRY_RUN -eq 0 ]]; then
+    echo
+    ok "Ajustes eliminados. Tras reiniciar se usará el valor por defecto del kernel (50 % de la RAM visible)."
+  fi
+}
+
+# ---- Parseo de argumentos ----
+case "${1:-status}" in
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+esac
+
+# Flags globales en cualquier posición
+ARGS=()
+for a in "$@"; do
+  case "$a" in
+    --dry-run) DRY_RUN=1 ;;
+    --force)   FORCE=1 ;;
+    *)         ARGS+=("$a") ;;
+  esac
+done
+set -- "${ARGS[@]:-status}"
+[[ $# -eq 0 ]] && set -- status
+
+case "$1" in
+  status|show)
+    status
+    ;;
+  set)
+    shift
+    cmd_set "${1:-}"
+    ;;
+  clear|reset|default)
+    cmd_clear
+    ;;
+  backup)
+    require_root
+    backup_files
+    ;;
+  *)
+    err "Comando desconocido: $1"
+    usage
+    exit 1
+    ;;
+esac

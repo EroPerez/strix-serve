@@ -23,11 +23,14 @@ jobs:
           echo "$HOME/.local/opt/cosmocc/bin" >> "$GITHUB_PATH"
 
       - name: Compilar en release
+        env:
+          VERSION: ${{ github.ref_name }}
         run: make release
 
       - name: Prueba basica
         run: |
           ./strix-serve.exe help >/dev/null
+          test "$(./strix-serve.exe version)" = "strix-serve ${GITHUB_REF_NAME}"
           ./gufo-stack.exe help >/dev/null
 
       - name: Publicar binarios en la release

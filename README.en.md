@@ -53,6 +53,11 @@ toolchain (`cosmocc`) on the `PATH` (on this PC it is at
     make run              # runs ./strix-serve.exe
     make run ARGS="up"    # passes arguments to it
     make clean            # removes the binaries and debug files
+    strix-serve version   # embedded version (also --version or -V)
+
+`make release` embeds `git describe --tags --always --dirty` in the binary; the
+GitHub release uses the tag name (`v1.3.0`). `strix-serve version` does not
+create directories or access the network.
 
 When a `v*` tag is pushed, `.github/workflows/release.yml` builds both CLIs with
 `cosmocc 5.1.0` and attaches `strix-serve.exe` and `gufo-stack.exe` to that

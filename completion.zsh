@@ -100,6 +100,7 @@ _strix_serve() {
       'chat:encender o apagar el chat (Open WebUI)'
       'lan:compartir en la red local (o solo localhost)'
       'autostart:arrancar al iniciar sesion'
+      'version:mostrar la version del binario'
       'help:ayuda'
     )
     _describe 'comando' cmds

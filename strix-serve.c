@@ -17,6 +17,10 @@
  * Correr:    ./strix-serve.exe help
  */
 
+#ifndef STRIX_SERVE_VERSION
+#define STRIX_SERVE_VERSION "desconocida"
+#endif
+
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -3464,6 +3468,7 @@ static void usage(void) {
 "strix-serve share [api] | unshare  publicar / cortar (Cloudflare)\n"
 "strix-serve keys                ver usuario y claves de LiteLLM\n"
 "strix-serve autostart on|off    arrancar al iniciar sesion\n"
+"strix-serve version             mostrar la version del binario\n"
 "\n"
 "Motores: gufo (GGUF, ghcr.io/gufo-org/toolboxes/gufo-runtime) por defecto, o\n"
 "halogen (peonist-ai/halogen-flash-server, Qwen3.8-Flash-Next y derivados .hgn).\n"
@@ -3479,6 +3484,10 @@ int main(int argc, char **argv) {
   const char *home = getenv("HOME"), *env;
   char *gmodels, *hmodels;
 
+  if (!strcmp(cmd, "version") || !strcmp(cmd, "--version") || !strcmp(cmd, "-V")) {
+    printf("strix-serve %s\n", STRIX_SERVE_VERSION);
+    return 0;
+  }
   if (!home) die("HOME no esta definido");
   /* Todo vive en una carpeta del home: STRIX_SERVE_HOME o ~/.strix-serve.
    * Ahi dentro: bin/ (el binario), state/ (estado y secretos) y

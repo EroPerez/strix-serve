@@ -13,7 +13,7 @@
  * "build-once, run-anywhere": funciona en Linux, Windows y macOS sin
  * dependencias. Solo necesita podman, systemctl y curl en la maquina.
  *
- * Compilar:  cosmocc -O2 -o strix-serve.exe strix-serve.c
+ * Compilar:  make release   (o: cosmocc -O2 -o strix-serve.exe strix-serve.c)
  * Correr:    ./strix-serve.exe help
  */
 

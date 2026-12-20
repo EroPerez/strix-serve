@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar toolchain de Cosmopolitan
+        run: |
+          curl -fsSL -o /tmp/cosmocc.zip \
+            https://github.com/jart/cosmopolitan/releases/download/5.1.0/cosmocc-5.1.0.zip
+          mkdir -p "$HOME/.local/opt/cosmocc"
+          unzip -q /tmp/cosmocc.zip -d "$HOME/.local/opt/cosmocc"
+          echo "$HOME/.local/opt/cosmocc/bin" >> "$GITHUB_PATH"
+
+      - name: Compilar en release
+        run: make release
+
+      - name: Prueba basica
+        run: |
+          ./strix-serve.exe help >/dev/null
+          ./gufo-stack.exe help >/dev/null
+
+      - name: Publicar binarios en la release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" strix-serve.exe gufo-stack.exe --clobber
+          else
+            gh release create "$tag" strix-serve.exe gufo-stack.exe \
+              --title "strix-serve + gufo-stack ${tag#v}" \
+              --generate-notes
+          fi

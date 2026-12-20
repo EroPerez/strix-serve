@@ -1881,7 +1881,7 @@ static void cmd_up_halogen(UpOpts *o, int argc, char **argv) {
          npu_on() ? ", con NPU" : "");
   printf("Si los pesos no estan en %s, los descarga (~118 GiB) y tarda.\n",
          halo_dir());
-  run("systemctl --user restart stack-gufo");
+  run("podman restart stack-gufo >/dev/null 2>&1 || true");
   if (!wait_url(url, 3600)) die("Halogen no arranco: strix-serve logs gufo");
   free(url);
   if (!discover_served())
@@ -2291,7 +2291,7 @@ static void reload(void) { /* regenera y reinicia solo lo que cambio */
   after = read_file(xasprintf("%s/stack-gufo.container", UNITS));
   if ((before == NULL) != (after == NULL) ||
       (before && after && strcmp(before, after) != 0)) {
-    run("systemctl --user restart stack-gufo");
+    run("podman restart stack-gufo >/dev/null 2>&1 || true");
     url = ready_url();
     if (!wait_url(url, 600)) {
       free(url);
@@ -2793,7 +2793,7 @@ static void cmd_lan(const char *what) {
   if (strcmp(state_of("stack-gufo"), "activo") == 0) {
     char *url;
     printf("Reiniciando stack-gufo (vuelve a cargar el modelo)...\n");
-    run("systemctl --user restart stack-gufo");
+    run("podman restart stack-gufo >/dev/null 2>&1 || true");
     url = ready_url();
     if (!wait_url(url, 600)) {
       free(url);

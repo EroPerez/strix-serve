@@ -156,6 +156,9 @@ escribe_config() {
 escribe_config "$GUFO" gufo <<'EOF'
 # Configuracion propia de gufo: una variable KEY=VALUE por linea.
 # Se inyecta en el contenedor al levantar el motor (# para comentarios).
+# CACHE_RAM_BYTES y NO_DRAFT tambien los lee el generador de la unidad;
+# una variable no vacia en el entorno de la CLI prevalece para ese uso.
+# CACHE_RAM_BYTES solo limita la cache cuando hay varias instancias.
 # CACHE_RAM_BYTES=4294967296
 # NO_DRAFT=1
 EOF

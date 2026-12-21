@@ -1150,7 +1150,35 @@ static void litellm_config(void) {
     free(pub);
   }
   free_lines(lines, n);
-  buf_add(&b, "general_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n");
+  
+  /* Agregar pass-through endpoints para Gufo (solo si no es Halogen) */
+  if (!halogen) {
+    buf_add(&b, "\n# Pass-through endpoints para modalidades de Gufo\n");
+    buf_add(&b, "general_settings:\n");
+    buf_add(&b, "  master_key: os.environ/LITELLM_MASTER_KEY\n");
+    buf_add(&b, "  pass_through_endpoints:\n");
+    buf_add(&b, "    - path: \"/v1/images/*\"\n");
+    buf_add(&b, "      target: \"http://stack-gufo:8080\"\n");
+    buf_add(&b, "      forward_headers: true\n");
+    buf_add(&b, "    - path: \"/v1/audio/speech\"\n");
+    buf_add(&b, "      target: \"http://stack-gufo:8080\"\n");
+    buf_add(&b, "      forward_headers: true\n");
+    buf_add(&b, "    - path: \"/v1/audio/transcriptions\"\n");
+    buf_add(&b, "      target: \"http://stack-gufo:8080\"\n");
+    buf_add(&b, "      forward_headers: true\n");
+    buf_add(&b, "    - path: \"/v1/systemone\"\n");
+    buf_add(&b, "      target: \"http://stack-gufo:8080\"\n");
+    buf_add(&b, "      forward_headers: true\n");
+    buf_add(&b, "    - path: \"/v1/embeddings\"\n");
+    buf_add(&b, "      target: \"http://stack-gufo:8080\"\n");
+    buf_add(&b, "      forward_headers: true\n");
+    buf_add(&b, "    - path: \"/v1/rerank\"\n");
+    buf_add(&b, "      target: \"http://stack-gufo:8080\"\n");
+    buf_add(&b, "      forward_headers: true\n");
+  } else {
+    buf_add(&b, "general_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n");
+  }
+  
   {
     char *p = xasprintf("%s/litellm.yaml", HERE);
     write_file(p, b.s);
@@ -2277,6 +2305,7 @@ static char **last_gufo_models(int *n) {
 /* forward declarations */
 static void cmd_down(void);
 static void cmd_up(int argc, char **argv);
+static void cmd_gufo_modality(int argc, char **argv);
 
 static void cmd_switch(int argc, char **argv) {
   if (argc < 1) die("uso: strix-serve switch <perfil>");
@@ -2494,6 +2523,92 @@ static void cmd_remove(const char *m) {
   }
   free_lines(lines, n);
   printf("Detenido: %s\n", m);
+}
+
+/* ---------------------------------------------------------------- gufo modalities */
+
+static const char *GUFO_MODALITIES[] = {
+  "llm", "embedding", "rerank", "asr", "tts", "image", "video", "decision", NULL
+};
+
+static void cmd_gufo_modality(int argc, char **argv) {
+  if (argc < 1) {
+    printf("Uso: strix-serve modalities <list|start|stop|status> [modalidad] [modelo]\n\n");
+    printf("Modalidades disponibles:\n");
+    printf("  llm         - Chat completions, responses, messages\n");
+    printf("  embedding   - Embeddings (/v1/embeddings)\n");
+    printf("  rerank      - Reranking (/v1/rerank)\n");
+    printf("  asr         - Speech recognition (/v1/audio/transcriptions)\n");
+    printf("  tts         - Text-to-speech (/v1/audio/speech)\n");
+    printf("  image       - Image generation (/v1/images/generations)\n");
+    printf("  video       - Video generation (/v1/videos)\n");
+    printf("  decision    - Decision models (/v1/systemone)\n\n");
+    printf("Ejemplos:\n");
+    printf("  strix-serve modalities list\n");
+    printf("  strix-serve modalities start image qwen-image-2.1\n");
+    printf("  strix-serve modalities stop tts\n");
+    printf("  strix-serve modalities status\n");
+    return;
+  }
+  
+  const char *action = argv[0];
+  
+  if (!strcmp(action, "list")) {
+    printf("Modalidades de Gufo:\n");
+    for (int i = 0; GUFO_MODALITIES[i]; i++) {
+      printf("  %s\n", GUFO_MODALITIES[i]);
+    }
+    return;
+  }
+  
+  if (!strcmp(action, "start")) {
+    if (argc < 2) die_usage("modalities start", "<modalidad> [modelo]");
+    const char *modality = argv[1];
+    const char *model_name = argc > 2 ? argv[2] : NULL;
+    
+    /* Verificar que la modalidad sea válida */
+    int valid = 0;
+    for (int i = 0; GUFO_MODALITIES[i]; i++) {
+      if (!strcmp(modality, GUFO_MODALITIES[i])) {
+        valid = 1;
+        break;
+      }
+    }
+    if (!valid) die("modalidad desconocida: %s (usa: strix-serve modalities list)", modality);
+    
+    /* Solo funciona con Gufo */
+    if (engine_is_halogen()) {
+      die("Las modalidades de Gufo solo funcionan con el motor Gufo.\n"
+          "Cambia a Gufo con: strix-serve up --gufo");
+    }
+    
+    printf("Iniciando modalidad '%s'...\n", modality);
+    if (model_name) {
+      printf("Modelo: %s\n", model_name);
+    }
+    
+    /* TODO: Implementar inicio real de la modalidad */
+    printf("Funcionalidad en desarrollo. Por ahora usa directamente:\n");
+    printf("  gufo serve %s --model <modelo> --port <puerto>\n", modality);
+    return;
+  }
+  
+  if (!strcmp(action, "stop")) {
+    if (argc < 2) die_usage("modalities stop", "<modalidad>");
+    const char *modality = argv[1];
+    printf("Deteniendo modalidad '%s'...\n", modality);
+    /* TODO: Implementar parada real */
+    return;
+  }
+  
+  if (!strcmp(action, "status")) {
+    printf("Estado de las modalidades:\n");
+    /* TODO: Implementar estado real */
+    printf("  (funcionalidad en desarrollo)\n");
+    return;
+  }
+  
+  die("acción desconocida: %s (usa: list, start, stop, status)", action);
 }
 
 /* saca la URL trycloudflare de una linea de registro; NULL si no la tiene.
@@ -3486,6 +3601,8 @@ static void usage(void) {
 "                                litellm | webui | db | tunnel (stack opcional)\n"
 "strix-serve profiles [list|add|rm]\n"
 "                                perfiles de arranque (nombre motor modelo ...)\n"
+"strix-serve modalities [list|start|stop|status] [modalidad] [modelo]\n"
+"                                modalidades de gufo (llm, embedding, rerank, asr, tts, image, video, decision)\n"
 "strix-serve chat on|off         encender/apagar el chat (Open WebUI)\n"
 "strix-serve lan on|off          publicar en la red local o solo en localhost\n"
 "strix-serve down | status | logs [gufo|halogen|litellm|webui|db|tunnel]\n"
@@ -3577,6 +3694,8 @@ int main(int argc, char **argv) {
     cmd_component(argc - 2, argv + 2);
   else if (!strcmp(cmd, "profile") || !strcmp(cmd, "profiles"))
     cmd_profiles(argc - 2, argv + 2);
+  else if (!strcmp(cmd, "gufo") || !strcmp(cmd, "modalities"))
+    cmd_gufo_modality(argc - 2, argv + 2);
   else if (!strcmp(cmd, "gufo")) cmd_gufo(argc - 2, argv + 2);
   else if (!strcmp(cmd, "add")) cmd_add(argc > 2 ? argv[2] : NULL, argc > 3 ? argv[3] : NULL);
   else if (!strcmp(cmd, "remove")) cmd_remove(argc > 2 ? argv[2] : NULL);

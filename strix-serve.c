@@ -2274,6 +2274,22 @@ static char **last_gufo_models(int *n) {
   return out;
 }
 
+/* forward declarations */
+static void cmd_down(void);
+static void cmd_up(int argc, char **argv);
+
+static void cmd_switch(int argc, char **argv) {
+  if (argc < 1) die("uso: strix-serve switch <perfil>");
+  cmd_down();
+  {
+    char *up_argv[3];
+    up_argv[0] = (char *)"--profile";
+    up_argv[1] = argv[0];
+    up_argv[2] = NULL;
+    cmd_up(2, up_argv);
+  }
+}
+
 static void cmd_up(int argc, char **argv) {
   UpOpts o;
   int i, gufo_argc, restore = 0;
@@ -3459,6 +3475,7 @@ static void usage(void) {
 "strix-serve                     elegir modelos, contexto y chat (o: up all | <id>[:128k]...)\n"
 "strix-serve up -c 64k <id>...   mismo contexto para todos\n"
 "strix-serve up gufo|halogen     cambiar de motor con su ultimo modelo\n"
+"strix-serve switch <perfil>     detener y arrancar con un perfil guardado\n"
 "strix-serve up --halogen [repo_o_hgn]\n"
 "                                usar halogen (Qwen3.8-Flash-Next en Strix Halo)\n"
 "  opciones de up: --profile <n> --port <n> --npu --chat/--no-chat\n"
@@ -3550,6 +3567,7 @@ int main(int argc, char **argv) {
   }
 
   if (!strcmp(cmd, "up")) cmd_up(argc - 2, argv + 2);
+  else if (!strcmp(cmd, "switch")) cmd_switch(argc - 2, argv + 2);
   else if (!strcmp(cmd, "down")) cmd_down();
   else if (!strcmp(cmd, "status")) cmd_status();
   else if (!strcmp(cmd, "ps")) list_running();

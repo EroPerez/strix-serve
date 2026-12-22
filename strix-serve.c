@@ -46,6 +46,7 @@ static const char *HERE, *ENV_FILE, *STATE, *MODELS, *UNITS, *EXTRA, *CTXFILE,
                  *NPUFILE, *PROFILEFILE, *SERVEDFILE, *PORTFILE;
 /* raiz de instalacion (~/.strix-serve) y carpetas por motor */
 static const char *ROOT, *GUFO_DIR, *HALO_DIR;
+static const char *current_modality = NULL; /* modalidad actual para gufo serve */
 static const char *GUFO_IMG = "ghcr.io/gufo-org/toolboxes/gufo-runtime:latest";
 /* --dry-run: destino alternativo de las unidades; NULL = escribir en UNITS */
 static const char *DRY = NULL;
@@ -982,7 +983,8 @@ static void gufo_unit(const char *m, const char *unit, int port, long ctx,
     has_extras = cnt > 0;
   }
   buf_init(&args);
-  buf_add(&args, "gufo serve --host 0.0.0.0 --port 8080 llm --model %s --context %ld", w, ctx);
+  buf_add(&args, "gufo serve --host 0.0.0.0 --port 8080 %s --model %s --context %ld", 
+          current_modality ? current_modality : "llm", w, ctx);
   for (i = 0; i < n; i++)
     buf_add(&args, " --served-model-name %s", names[i]);
   /* con varias instancias, limitar la cache en RAM de cada una */
@@ -1998,7 +2000,7 @@ static void cmd_up_halogen(UpOpts *o, int argc, char **argv) {
 
 /* ---------------------------------------------------------------- up: gufo */
 
-static void cmd_up_gufo(UpOpts *o, int argc, char **argv) {
+static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) {
   char **list;
   int nlist = 0, i, j, ask = 0, failed = 0, want_chat = 1;
   long c = o->ctx;
@@ -2141,7 +2143,9 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv) {
   for (i = 0; i < nsel; i++) check_ctx(sel[i].id, sel[i].ctx);
 
   if (o->dry) { /* solo imprime lo que haria; no toca nada */
+    current_modality = modality;
     print_dry("gufo", sel[0].id, sel[0].ctx);
+    current_modality = NULL;
     return;
   }
 
@@ -2213,7 +2217,11 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv) {
   set_engine("gufo");
   set_npu(0);
   if (o->port) set_port(o->port);
+  
+  /* Establecer la modalidad actual antes de generar las unidades */
+  current_modality = modality;
   write_units();
+  current_modality = NULL; /* limpiar después de usar */
   {
     Buf b;
     buf_init(&b);
@@ -2305,7 +2313,6 @@ static char **last_gufo_models(int *n) {
 /* forward declarations */
 static void cmd_down(void);
 static void cmd_up(int argc, char **argv);
-static void cmd_gufo_modality(int argc, char **argv);
 
 static void cmd_switch(int argc, char **argv) {
   if (argc < 1) die("uso: strix-serve switch <perfil>");
@@ -2326,6 +2333,7 @@ static void cmd_up(int argc, char **argv) {
   char **gufo_argv;
   char **pos = calloc((size_t)argc + 1, sizeof *pos);
   int npos = 0;
+  const char *modality = NULL;
 
   memset(&o, 0, sizeof o);
   o.chat = -1;
@@ -2356,6 +2364,12 @@ static void cmd_up(int argc, char **argv) {
       if (i + 1 >= argc) die("falta el nombre despues de --profile");
       free(o.profile);
       o.profile = xstrdup(argv[++i]);
+    } else if (!strcmp(a, "--llm") || !strcmp(a, "--image") || 
+               !strcmp(a, "--audio") || !strcmp(a, "--video") ||
+               !strcmp(a, "--embedding") || !strcmp(a, "--rerank") ||
+               !strcmp(a, "--decision") || !strcmp(a, "--tts") ||
+               !strcmp(a, "--asr")) {
+      modality = a + 2; /* saltar "--" */
     } else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
       usage_up();
       exit(0);
@@ -2374,6 +2388,13 @@ static void cmd_up(int argc, char **argv) {
     free(pos[0]);
     memmove(pos, pos + 1, (size_t)--npos * sizeof *pos);
   }
+  
+  /* Si se especifico una modalidad, solo funciona con Gufo */
+  if (modality && o.halogen) {
+    die("las modalidades (--image, --audio, --video, etc.) solo funcionan con Gufo.\n"
+        "Usa: strix-serve up --gufo %s", modality);
+  }
+  
   apply_profile(&o);
   /* un perfil puede traer el modelo: si no se dio ninguno, ese es */
   gufo_argc = npos;
@@ -2388,7 +2409,7 @@ static void cmd_up(int argc, char **argv) {
   if (o.halogen || (!o.gufo && gufo_argc == 0 && engine_is_halogen()))
     cmd_up_halogen(&o, npos, pos);
   else
-    cmd_up_gufo(&o, gufo_argc, gufo_argv);
+    cmd_up_gufo(&o, gufo_argc, gufo_argv, modality);
   free(pos);
 }
 
@@ -2530,86 +2551,6 @@ static void cmd_remove(const char *m) {
 static const char *GUFO_MODALITIES[] = {
   "llm", "embedding", "rerank", "asr", "tts", "image", "video", "decision", NULL
 };
-
-static void cmd_gufo_modality(int argc, char **argv) {
-  if (argc < 1) {
-    printf("Uso: strix-serve modalities <list|start|stop|status> [modalidad] [modelo]\n\n");
-    printf("Modalidades disponibles:\n");
-    printf("  llm         - Chat completions, responses, messages\n");
-    printf("  embedding   - Embeddings (/v1/embeddings)\n");
-    printf("  rerank      - Reranking (/v1/rerank)\n");
-    printf("  asr         - Speech recognition (/v1/audio/transcriptions)\n");
-    printf("  tts         - Text-to-speech (/v1/audio/speech)\n");
-    printf("  image       - Image generation (/v1/images/generations)\n");
-    printf("  video       - Video generation (/v1/videos)\n");
-    printf("  decision    - Decision models (/v1/systemone)\n\n");
-    printf("Ejemplos:\n");
-    printf("  strix-serve modalities list\n");
-    printf("  strix-serve modalities start image qwen-image-2.1\n");
-    printf("  strix-serve modalities stop tts\n");
-    printf("  strix-serve modalities status\n");
-    return;
-  }
-  
-  const char *action = argv[0];
-  
-  if (!strcmp(action, "list")) {
-    printf("Modalidades de Gufo:\n");
-    for (int i = 0; GUFO_MODALITIES[i]; i++) {
-      printf("  %s\n", GUFO_MODALITIES[i]);
-    }
-    return;
-  }
-  
-  if (!strcmp(action, "start")) {
-    if (argc < 2) die_usage("modalities start", "<modalidad> [modelo]");
-    const char *modality = argv[1];
-    const char *model_name = argc > 2 ? argv[2] : NULL;
-    
-    /* Verificar que la modalidad sea válida */
-    int valid = 0;
-    for (int i = 0; GUFO_MODALITIES[i]; i++) {
-      if (!strcmp(modality, GUFO_MODALITIES[i])) {
-        valid = 1;
-        break;
-      }
-    }
-    if (!valid) die("modalidad desconocida: %s (usa: strix-serve modalities list)", modality);
-    
-    /* Solo funciona con Gufo */
-    if (engine_is_halogen()) {
-      die("Las modalidades de Gufo solo funcionan con el motor Gufo.\n"
-          "Cambia a Gufo con: strix-serve up --gufo");
-    }
-    
-    printf("Iniciando modalidad '%s'...\n", modality);
-    if (model_name) {
-      printf("Modelo: %s\n", model_name);
-    }
-    
-    /* TODO: Implementar inicio real de la modalidad */
-    printf("Funcionalidad en desarrollo. Por ahora usa directamente:\n");
-    printf("  gufo serve %s --model <modelo> --port <puerto>\n", modality);
-    return;
-  }
-  
-  if (!strcmp(action, "stop")) {
-    if (argc < 2) die_usage("modalities stop", "<modalidad>");
-    const char *modality = argv[1];
-    printf("Deteniendo modalidad '%s'...\n", modality);
-    /* TODO: Implementar parada real */
-    return;
-  }
-  
-  if (!strcmp(action, "status")) {
-    printf("Estado de las modalidades:\n");
-    /* TODO: Implementar estado real */
-    printf("  (funcionalidad en desarrollo)\n");
-    return;
-  }
-  
-  die("acción desconocida: %s (usa: list, start, stop, status)", action);
-}
 
 /* saca la URL trycloudflare de una linea de registro; NULL si no la tiene.
  * (evita filtrar con grep: se recorre el texto y se valida el dominio) */
@@ -3591,6 +3532,14 @@ static void usage(void) {
 "strix-serve up -c 64k <id>...   mismo contexto para todos\n"
 "strix-serve up gufo|halogen     cambiar de motor con su ultimo modelo\n"
 "strix-serve switch <perfil>     detener y arrancar con un perfil guardado\n"
+"strix-serve up --gufo --llm     levantar Gufo en modo LLM (chat, completions)\n"
+"strix-serve up --gufo --image   levantar Gufo en modo imagen (generacion/edicion)\n"
+"strix-serve up --gufo --tts     levantar Gufo en modo TTS (texto a voz)\n"
+"strix-serve up --gufo --asr     levantar Gufo en modo ASR (reconocimiento de voz)\n"
+"strix-serve up --gufo --embedding levantar Gufo en modo embeddings\n"
+"strix-serve up --gufo --rerank  levantar Gufo en modo reranking\n"
+"strix-serve up --gufo --decision levantar Gufo en modo decisiones\n"
+"strix-serve up --gufo --video   levantar Gufo en modo video\n"
 "strix-serve up --halogen [repo_o_hgn]\n"
 "                                usar halogen (Qwen3.8-Flash-Next en Strix Halo)\n"
 "  opciones de up: --profile <n> --port <n> --npu --chat/--no-chat\n"
@@ -3601,8 +3550,6 @@ static void usage(void) {
 "                                litellm | webui | db | tunnel (stack opcional)\n"
 "strix-serve profiles [list|add|rm]\n"
 "                                perfiles de arranque (nombre motor modelo ...)\n"
-"strix-serve modalities [list|start|stop|status] [modalidad] [modelo]\n"
-"                                modalidades de gufo (llm, embedding, rerank, asr, tts, image, video, decision)\n"
 "strix-serve chat on|off         encender/apagar el chat (Open WebUI)\n"
 "strix-serve lan on|off          publicar en la red local o solo en localhost\n"
 "strix-serve down | status | logs [gufo|halogen|litellm|webui|db|tunnel]\n"
@@ -3694,8 +3641,6 @@ int main(int argc, char **argv) {
     cmd_component(argc - 2, argv + 2);
   else if (!strcmp(cmd, "profile") || !strcmp(cmd, "profiles"))
     cmd_profiles(argc - 2, argv + 2);
-  else if (!strcmp(cmd, "gufo") || !strcmp(cmd, "modalities"))
-    cmd_gufo_modality(argc - 2, argv + 2);
   else if (!strcmp(cmd, "gufo")) cmd_gufo(argc - 2, argv + 2);
   else if (!strcmp(cmd, "add")) cmd_add(argc > 2 ? argv[2] : NULL, argc > 3 ? argv[3] : NULL);
   else if (!strcmp(cmd, "remove")) cmd_remove(argc > 2 ? argv[2] : NULL);

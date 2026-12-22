@@ -37,6 +37,7 @@ static const char *LITELLM_IMG = "ghcr.io/berriai/litellm:main-stable";
 static const char *WEBUI_IMG = "ghcr.io/open-webui/open-webui:main";
 static const char *DB_IMG = "docker.io/library/postgres:17-alpine";
 static const char *CF_IMG = "docker.io/cloudflare/cloudflared:latest";
+static const char *current_modality = NULL; /* modalidad actual para gufo serve */
 
 /* ------------------------------------------------------------------ utilidades */
 
@@ -721,7 +722,8 @@ static void gufo_unit(const char *m, const char *unit, int port, long ctx,
     has_extras = cnt > 0;
   }
   buf_init(&args);
-  buf_add(&args, "gufo serve --host 0.0.0.0 --port 8080 llm --model %s --context %ld", w, ctx);
+  buf_add(&args, "gufo serve --host 0.0.0.0 --port 8080 %s --model %s --context %ld", 
+          current_modality ? current_modality : "llm", w, ctx);
   for (i = 0; i < n; i++)
     buf_add(&args, " --served-model-name %s", names[i]);
   /* con varias instancias, limitar la cache en RAM de cada una */
@@ -1156,6 +1158,23 @@ static void cmd_up(int argc, char **argv) {
   int nsel = 0;
   char ans[4096];
   char *m;
+  const char *modality = NULL;
+
+  /* Parsear opciones de modalidad al inicio */
+  for (i = 0; i < argc; i++) {
+    const char *a = argv[i];
+    if (!strcmp(a, "--llm") || !strcmp(a, "--image") || 
+        !strcmp(a, "--audio") || !strcmp(a, "--video") ||
+        !strcmp(a, "--embedding") || !strcmp(a, "--rerank") ||
+        !strcmp(a, "--decision") || !strcmp(a, "--tts") ||
+        !strcmp(a, "--asr")) {
+      modality = a + 2; /* saltar "--" */
+      /* Remover esta opción de los argumentos */
+      memmove(argv + i, argv + i + 1, (size_t)(argc - i - 1) * sizeof *argv);
+      argc--;
+      i--;
+    }
+  }
 
   if (argc >= 1 && strcmp(argv[0], "-c") == 0) {
     if (argc < 2) die("falta el contexto despues de -c");
@@ -1345,7 +1364,11 @@ static void cmd_up(int argc, char **argv) {
     fclose(f);
     free(p);
   }
+  
+  /* Establecer la modalidad actual antes de generar las unidades */
+  current_modality = modality;
   write_units();
+  current_modality = NULL; /* limpiar después de usar */
   {
     Buf b;
     buf_init(&b);
@@ -1895,6 +1918,14 @@ static void usage(void) {
   puts(
 "gufo-stack                     elegir modelos, contexto y chat (o: up all | <id>[:128k]...)\n"
 "gufo-stack up -c 64k <id>...   mismo contexto para todos\n"
+"gufo-stack up --llm <id>       levantar Gufo en modo LLM (chat, completions)\n"
+"gufo-stack up --image <id>     levantar Gufo en modo imagen (generacion/edicion)\n"
+"gufo-stack up --tts <id>       levantar Gufo en modo TTS (texto a voz)\n"
+"gufo-stack up --asr <id>       levantar Gufo en modo ASR (reconocimiento de voz)\n"
+"gufo-stack up --embedding <id> levantar Gufo en modo embeddings\n"
+"gufo-stack up --rerank <id>    levantar Gufo en modo reranking\n"
+"gufo-stack up --decision <id>  levantar Gufo en modo decisiones\n"
+"gufo-stack up --video <id>     levantar Gufo en modo video\n"
 "gufo-stack chat on|off         encender/apagar el chat (Open WebUI)\n"
 "gufo-stack lan on|off          publicar en la red local o solo en localhost\n"
 "gufo-stack down | status | logs [gufo|litellm|webui|db]\n"

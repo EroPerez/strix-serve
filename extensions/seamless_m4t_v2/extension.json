@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "seamless_m4t_v2",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.0",
+  "entry": "seamless_m4t_v2_register",
+  "registration_target": "gufo_seamless_m4t_v2",
+  "depends": [],
+  "platforms": ["linux"],
+  "providers": [
+    {
+      "id": "seamless-m4t-v2",
+      "capability": "speech_recognition",
+      "keys": ["gguf:seamless_m4t_v2"],
+      "model_ids": ["seamless-m4t-v2"],
+      "target": "gufo_seamless_m4t_v2",
+      "entry": "seamless_m4t_v2_provider_register"
+    }
+  ],
+  "options": [],
+  "targets": {
+    "gufo_seamless_m4t_v2": {
+      "requires": []
+    }
+  },
+  "licenses": ["LICENSE"]
+}

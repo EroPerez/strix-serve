@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "seamless_expressive",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.0",
+  "entry": "seamless_expressive_register",
+  "registration_target": "gufo_seamless_expressive",
+  "depends": [],
+  "platforms": ["linux"],
+  "providers": [
+    {
+      "id": "seamless-expressive",
+      "capability": "speech_recognition",
+      "keys": ["gguf:seamless_expressive"],
+      "model_ids": ["seamless-expressive"],
+      "target": "gufo_seamless_expressive",
+      "entry": "seamless_expressive_provider_register"
+    }
+  ],
+  "options": [],
+  "targets": {
+    "gufo_seamless_expressive": {
+      "requires": []
+    }
+  },
+  "licenses": ["LICENSE"]
+}

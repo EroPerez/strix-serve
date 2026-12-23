@@ -25,7 +25,7 @@ encoder/decoder, T2U and vocoder. On AMD GPUs it is accelerated with HIP.
 | HiFi-GAN unit vocoder (CodeHiFiGAN) | done; waveform relative RMS error < 2e-5 |
 | GPU (HIP): resident speech encoder (fp16 GEMM), resident text decoder, vocoder, attention | done, see Benchmarks |
 | Beam search (`SEAMLESS_M4T_NUM_BEAMS`), same algorithm as transformers 5.x | done; verified against `num_beams=5` |
-| Long-audio chunking for speech to text (`SEAMLESS_M4T_CHUNK_SECONDS`, default 8 s) | done; own design, tuned on three Earnings-21 calls (see Benchmarks) |
+| Long-audio chunking for speech to text (`SEAMLESS_M4T_CHUNK_SECONDS`, default 7 s, pause-aware cuts) | done; own design, tuned on three Earnings-21 calls (see Benchmarks) |
 | Host memory: F16 and Q8_0 weights stay memory-mapped (no fp32 expansion) when a GPU is used | done; RSS 13.5 GB → ~0.6 GB at load (F16), ~2.3 GB peak with Q8_0 |
 | Beam search batched on the GPU (all beams in one pass over the weights, log-softmax and top-K on the device) | done; same tokens as HF |
 | T2U encoder, T2U decoder and the text-decoder pass that feeds it on the GPU | done; units identical |
@@ -37,9 +37,10 @@ encoder/decoder, T2U and vocoder. On AMD GPUs it is accelerated with HIP.
   **output** language. If it matches the spoken language the result is a transcription,
   otherwise a translation. Accepts `es`, `spa`, `Spanish`, `es-MX`... Without
   `language`, `SEAMLESS_M4T_DEFAULT_LANGUAGE` or `eng` is used (the model does not
-  detect the spoken language). Audio longer than ~12 s is cut at the quietest point of
-  the last 5 s of each 8 s chunk and the texts are joined (`SEAMLESS_M4T_CHUNK_SECONDS`,
-  `0` disables); the limit is now 3600 s (speech to speech included). `SEAMLESS_M4T_NUM_BEAMS=N` (1-16) turns on beam
+  detect the spoken language). Audio longer than ~9 s is cut at the longest pause
+  (>= 150 ms, energy below 5 % of the median) in the second half of each chunk of at most 7 s,
+  falling back to the quietest 100 ms of the last 5 s, and the texts are joined
+  (`SEAMLESS_M4T_CHUNK_SECONDS`, `0` disables; `SEAMLESS_M4T_CHUNK_MODE=quiet` uses only the fallback); the limit is now 3600 s (speech to speech included). `SEAMLESS_M4T_NUM_BEAMS=N` (1-16) turns on beam
   search for every request (Gufo has no per-request parameter for it).
 * **Text to speech** (`/v1/audio/speech`): `language` = language of the text (English
   by default); `voice` = output language plus an optional speaker, e.g. `spa`,
@@ -183,7 +184,7 @@ The extension was built with `gufo extension install` and loaded in `gufo serve 
 | ASR, `language=xx` | HTTP 400 (`invalid_transcription_request`) |
 | ASR, 8 ms clip | HTTP 400, "audio shorter than 25 ms" |
 | ASR, 8 kHz stereo MP3 | HTTP 200 (downmixed and resampled by Gufo) |
-| ASR, 62 s clip | HTTP 200, chunked into 8 s pieces, full transcript (ten repetitions of the phrase) |
+| ASR, 62 s clip | HTTP 200, chunked into 7 s pieces, full transcript (ten repetitions of the phrase) |
 | TTS, `voice=same`, `spa` and default voice | HTTP 200, 16 kHz mono WAV |
 | TTS, unknown voice | HTTP 400 |
 | Round trip: synthesized WAV fed back to ASR | original text recovered ("Hello, how are you today?", "Hola, ¿cómo estás hoy?") |
@@ -290,6 +291,27 @@ on the two noisy calls. The mean over the three calls puts 6 s and 8 s within 0.
 each other, so 8 s stays as the default (best on the cleanest call, no significant loss on
 the others); `SEAMLESS_M4T_CHUNK_SECONDS=6` is a reasonable choice for noisy telephone audio.
 
+**Pause-aware cuts.** The cut point matters as much as the length. Instead of the quietest
+100 ms window, the cut now goes to the longest pause of the second half of the chunk (the
+old rule remains the fallback and `SEAMLESS_M4T_CHUNK_MODE=quiet`). Normalized WER, same
+three calls, greedy, F16, GPU:
+
+| Max chunk | Call 1 | Call 2 | Call 3 | Mean | Quietest-window rule, mean |
+|---|---|---|---|---|---|
+| 5 s | 17.2 % | 24.4 % | 27.7 % | 23.1 % | n/a |
+| 6 s | 14.4 % | 24.5 % | 19.9 % | 19.6 % | 24.1 % |
+| **7 s (default)** | 13.2 % | 21.8 % | 22.8 % | **19.3 %** | not run |
+| 8 s | 11.9 % | 24.6 % | 27.2 % | 21.2 % | 24.3 % |
+| 10 s | 12.6 % | 23.4 % | 30.6 % | 22.2 % | 30.4 % |
+| 12 s | 12.7 % | 27.3 % | 29.4 % | 23.1 % | n/a |
+
+Cutting in real pauses lowers the mean by about 5 points at the same length and flattens
+the curve (10-12 s no longer collapse). 6 s and 7 s are within noise of each other; 7 s
+was picked. Caveats: three calls from one dataset, WER normalization is approximate
+(call 3 reads 22.8 % in the end-to-end default run vs. 22.8 % in the table, same value),
+and the figures from the earlier tables above used the old cut rule. Full
+`verify_pipeline.sh --gpu` against the transformers golden data: 0 failures.
+
 Long chunks lose words (the model is trained on sentence-sized inputs and summarizes
 or stops early: 30 s chunks drop 30 % of the words), very short ones cut words in half
 and hurt context, so the optimum is around 8–10 s. The default changed from 10 s to 8 s
@@ -383,9 +405,10 @@ compiled in; otherwise `src/gpu_stub.cpp` is used and everything runs on the CPU
    of ~1.6 s of encoder time, so the upper bound is well under 0.5 s; packed fp16 dot
    products would need a numerical study against the fp32 reference (matrix-core tiles
    would be the real fix). Deliberately not done.
-2. Chunk length is audio dependent (8-10 s on a clean call, 5-6 s on two noisy ones);
-   a silence/VAD-driven cut or an adaptive length would be the next step, three calls
-   from one dataset are not enough to pick a better single constant.
+2. More recordings (other domains, other languages) to confirm the chunk length. A
+   "cut at the first strong pause" variant (>= 300-500 ms pause after 30-40 % of a 9-12 s
+   maximum) was tried and gave the same mean WER (19.7-21.0 % vs 19.3 %), so the simple
+   longest-pause rule stays; a neural VAD or sentence-level segmentation is untested.
 3. Per-request beam count through Gufo: not possible today, its API has no
    extension-specific options. Beams are set with `SEAMLESS_M4T_NUM_BEAMS` or, in
    `seamless_server`, with `beams=`.

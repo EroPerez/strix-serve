@@ -228,21 +228,54 @@ namespace {
 // transformers no trocea.
 std::vector<std::size_t> ChunkBounds(const float* pcm, std::size_t samples, std::size_t chunk) {
   const std::size_t kWin = 160, kBack = 5 * 16000, kMin = 16000;  // 10 ms, 5 s, 1 s
+  // Por defecto el corte cae en la pausa mas larga (frames de 10 ms con energia < 5 % de la
+  // mediana del audio, >= 150 ms) de [chunk/2, chunk]; sin pausa se usa la ventana mas
+  // silenciosa de los ultimos 5 s. SEAMLESS_M4T_CHUNK_MODE=quiet fuerza solo lo segundo.
+  const char* mode = std::getenv("SEAMLESS_M4T_CHUNK_MODE");
+  const bool pause_mode = mode == nullptr || std::string(mode) != "quiet";
+  std::vector<double> fe;
+  double thr = 0;
+  if (pause_mode) {
+    fe.resize(samples / kWin);
+    for (std::size_t f = 0; f < fe.size(); ++f) {
+      double e = 0;
+      for (std::size_t i = 0; i < kWin; ++i) e += static_cast<double>(pcm[f * kWin + i]) * pcm[f * kWin + i];
+      fe[f] = e;
+    }
+    std::vector<double> sorted = fe;
+    std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
+    thr = sorted.empty() ? 0 : 0.05 * sorted[sorted.size() / 2];
+  }
   std::vector<std::size_t> cuts{0};
   std::size_t begin = 0;
   while (begin < samples) {
     std::size_t end = std::min(samples, begin + chunk);
     if (samples - end < kMin) end = samples;  // no dejar un resto minimo
     if (end < samples) {
-      const std::size_t lo = std::max(begin + kMin, end > kBack ? end - kBack : 0);
-      std::size_t best = end;
-      double best_e = 1e300;
-      for (std::size_t p = lo; p + 10 * kWin <= end; p += kWin) {
-        double e = 0;
-        for (std::size_t i = 0; i < 10 * kWin; ++i) e += static_cast<double>(pcm[p + i]) * pcm[p + i];
-        if (e < best_e) { best_e = e; best = p + 5 * kWin; }
+      bool done = false;
+      if (pause_mode) {
+        const std::size_t lo_f = (begin + std::max(kMin, chunk / 2)) / kWin, hi_f = end / kWin;
+        std::size_t best_len = 14, best_mid = 0;  // pausas de al menos 150 ms
+        for (std::size_t f = lo_f; f < hi_f;) {
+          if (fe[f] >= thr) { ++f; continue; }
+          std::size_t g = f;
+          while (g < hi_f && fe[g] < thr) ++g;
+          if (g - f >= best_len) { best_len = g - f; best_mid = (f + g) / 2; }
+          f = g;
+        }
+        if (best_mid > 0) { end = best_mid * kWin; done = true; }
       }
-      end = best;
+      if (!done) {
+        const std::size_t lo = std::max(begin + kMin, end > kBack ? end - kBack : 0);
+        std::size_t best = end;
+        double best_e = 1e300;
+        for (std::size_t p = lo; p + 10 * kWin <= end; p += kWin) {
+          double e = 0;
+          for (std::size_t i = 0; i < 10 * kWin; ++i) e += static_cast<double>(pcm[p + i]) * pcm[p + i];
+          if (e < best_e) { best_e = e; best = p + 5 * kWin; }
+        }
+        end = best;
+      }
     }
     cuts.push_back(end);
     begin = end;

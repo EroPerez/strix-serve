@@ -15,6 +15,8 @@ std::unique_ptr<BatchDecodeSession> CreateBatchSession(
 
 bool DecoderPrefill(const DecoderRef&, int, const float*, const int*, int, std::vector<float>*) { return false; }
 
+bool RunT2uEncoder(const std::vector<T2uEncLayerRef>&, const float*, const float*, int, int, int, float*, int) { return false; }
+
 bool RunT2uDecoder(const T2uRef&, const float*, int, std::vector<int>*) { return false; }
 
 std::vector<std::unique_ptr<DecodeSession>> CreateBeamSessions(

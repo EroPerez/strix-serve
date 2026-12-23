@@ -193,7 +193,25 @@ bool UnitModel::Generate(const std::vector<int>& seq, const float* dec_hidden,
   // 1) codificador T2U sobre los estados del decodificador de texto
   Buf enc(N, H);
   std::memcpy(enc.get(), dec_hidden, static_cast<std::size_t>(N) * H * sizeof(float));
-  RunEncoder(m.enc, m.enc_ln, enc.get(), N, H, heads, m.cfg.ffn);
+  bool enc_done = false;
+  if (gpu::Enabled() && hd == 64 &&
+      !(std::getenv("SEAMLESS_M4T_GPU_T2U") != nullptr && std::getenv("SEAMLESS_M4T_GPU_T2U")[0] == '0')) {
+    auto E = [](const Linear& l) {
+      return gpu::EncLin{l.AsGpu(), l.b.empty() ? nullptr : l.b.data(), l.out, l.in};
+    };
+    std::vector<gpu::T2uEncLayerRef> refs;
+    for (const EncLayer& L : m.enc) {
+      gpu::T2uEncLayerRef r;
+      r.sa.q = E(L.sa.q); r.sa.k = E(L.sa.k); r.sa.v = E(L.sa.v); r.sa.o = E(L.sa.o);
+      r.ffn.up = E(L.fc1); r.ffn.down = E(L.fc2);
+      r.sa_g = L.sa_ln.gamma.data(); r.sa_b = L.sa_ln.beta.data();
+      r.ffn_g = L.ffn_ln.gamma.data(); r.ffn_b = L.ffn_ln.beta.data();
+      refs.push_back(r);
+    }
+    enc_done = gpu::RunT2uEncoder(refs, m.enc_ln.gamma.data(), m.enc_ln.beta.data(), H, heads,
+                                  m.cfg.ffn, enc.get(), N);
+  }
+  if (!enc_done) RunEncoder(m.enc, m.enc_ln, enc.get(), N, H, heads, m.cfg.ffn);
 
   // 2) caracteres por subword y ids de caracter
   std::vector<int> sub_ids(seq.begin() + 2, seq.end() - 1);

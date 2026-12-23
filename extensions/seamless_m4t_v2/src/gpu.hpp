@@ -173,6 +173,13 @@ struct T2uRef {
   EncLin lm;                                      // [vocab, H] sin sesgo
   int hidden = 0, heads = 0, vocab = 0;
 };
+// Codificador T2U (capas pre-LN con FFN ReLU) sobre h [N, H] en el host; sustituye a h.
+struct T2uEncLayerRef {
+  EncAttn sa; EncFfn ffn;
+  const float *sa_g = nullptr, *sa_b = nullptr, *ffn_g = nullptr, *ffn_b = nullptr;
+};
+bool RunT2uEncoder(const std::vector<T2uEncLayerRef>& layers, const float* ln_g, const float* ln_b,
+                   int hidden, int heads, int ffn, float* h, int N);
 // h0 [T, H]: estados tras duracion y posiciones. Devuelve el argmax por fila.
 bool RunT2uDecoder(const T2uRef& r, const float* h0, int T, std::vector<int>* units);
 

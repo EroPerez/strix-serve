@@ -28,7 +28,7 @@ encoder/decoder, T2U and vocoder. On AMD GPUs it is accelerated with HIP.
 | Long-audio chunking for speech to text (`SEAMLESS_M4T_CHUNK_SECONDS`, default 10 s) | done; own design, not comparable to transformers |
 | Host memory: F16 and Q8_0 weights stay memory-mapped (no fp32 expansion) when a GPU is used | done; RSS 13.5 GB → ~0.6 GB at load (F16), ~2.3 GB peak with Q8_0 |
 | Beam search batched on the GPU (all beams in one pass over the weights, log-softmax and top-K on the device) | done; same tokens as HF |
-| T2U decoder and the text-decoder pass that feeds it on the GPU | done; units identical |
+| T2U encoder, T2U decoder and the text-decoder pass that feeds it on the GPU | done; units identical |
 | Long-audio chunking for speech to speech | done (same design as speech to text) |
 
 ### What is exposed in Gufo
@@ -241,8 +241,11 @@ warm over HTTP (decoder 0.81 s, ~28 ms/token vs ~13 ms greedy). The first versio
 beam as its own decoder step and took 1.7 s (decoder 1.65 s, ~71 ms/token); batching the
 beams in one pass over the weights (`GemvHalfB`), reordering their KV caches with one
 gather kernel per layer and doing log-softmax + top-K on the device brought it to ~2×
-greedy. The remaining cost is mostly the top-K kernel (one block per beam) and the
-cache reordering.
+greedy. A two-phase multi-block top-K, activations in LDS for the batched GEMV and a
+batch-size-specialised kernel were tried afterwards and only moved the decoder from
+~0.75 s to ~0.71 s; profiling shows ~20 ms of GPU time per token against ~12 ms for greedy
+(5 sequences' attention, KV-cache gather and the 256k-row LM head), plus ~6 ms of host
+bookkeeping per token.
 
 **Speech to speech (`seamless_server`, GPU), 6.3 s input → Spanish, 290 units:**
 
@@ -253,8 +256,8 @@ cache reordering.
 | warm, 5 beams | 96 ms | 838 ms | 118 ms | 120 ms | 1.2 s |
 
 History of the warm run: 1.8 s (encoder 326 ms, vocoder 874 ms) → 0.8 s with the
-resident encoder and vocoder → 0.70 s. T2U went from ~210 ms to ~110 ms by moving its
-decoder (6 post-LN layers with 7-tap convolutions) to the GPU (fp32 products, so the
+resident encoder and vocoder → 0.70 s. T2U went from ~210 ms to ~100 ms by moving its
+encoder and decoder (6 post-LN layers with 7-tap convolutions) to the GPU (fp32 products, so the
 units stay identical) and by running the teacher-forced text-decoder pass that feeds it
 (`DecoderPrefill`: all tokens at once, cross K/V computed on the device) on the GPU as
 well; that pass dropped from ~125 ms to ~40 ms.
@@ -275,7 +278,7 @@ in fp16 with fp32 accumulation for the speech encoder). The decoder keeps its KV
 and runs a whole step on one queue, returning only the token id (or the logits for beam
 search). Also on the device: the T2U decoder, the batched prefill pass for T2U and the
 Q8_0 → fp16 dequantization. Still on the CPU: fbank (1.5 ms for 5 s, 27 ms for 62 s, so
-not worth moving), the tokenizer, the T2U encoder and duration predictor, embeddings and
+not worth moving), the tokenizer, the T2U duration predictor (3–5 ms), embeddings and
 beam bookkeeping.
 
 ### Not covered / caveats
@@ -325,12 +328,12 @@ compiled in; otherwise `src/gpu_stub.cpp` is used and everything runs on the CPU
 
 ## Next
 
-1. Use fp16 (packed math) inside the speech-encoder attention kernel; it dominates long
-   inputs (not attempted: it needs a numerical study against the fp32 reference).
-2. Move the T2U encoder and duration predictor to the GPU, and faster beam top-K
-   (several blocks per beam).
-3. Evaluate chunking with a real long recording (WER) and tune the default chunk length;
+1. fp16 attention in the speech encoder. Measured on the 62 s clip: attention is ~0.55 s
+   of ~1.6 s of encoder time, so the upper bound is well under 0.5 s; packed fp16 dot
+   products would need a numerical study against the fp32 reference (matrix-core tiles
+   would be the real fix). Deliberately not done.
+2. Evaluate chunking with a real long recording (WER) and tune the default chunk length;
    no such recording was available offline for this work.
-4. Per-request beam count through Gufo: not possible today, its API has no
+3. Per-request beam count through Gufo: not possible today, its API has no
    extension-specific options. Beams are set with `SEAMLESS_M4T_NUM_BEAMS` or, in
    `seamless_server`, with `beams=`.

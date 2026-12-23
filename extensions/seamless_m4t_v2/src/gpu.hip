@@ -211,18 +211,23 @@ __global__ void GemvHalf(const __half* __restrict__ w, const float* __restrict__
 // Lote de hasta 16 haces: y[b, row] = dot(w[row, :], x[b, :]) (+ bias). El peso se
 // lee una sola vez para todos los haces. x se lee de memoria global (L2).
 // mode: 0 = guardar, 1 = ReLU, 2 = sumar a y.
-template <int MODE>
+template <int MODE, int NB>
 __global__ void GemvHalfB(const __half* __restrict__ w, const float* __restrict__ x,
                           const float* __restrict__ bias, float* __restrict__ y,
-                          int out, int in, int B) {
+                          int out, int in, int B, int lds) {
+  extern __shared__ float xs[];
+  if (lds)  // x [B, in] a LDS: cada onda lo reutiliza para todas sus filas
+    for (int i = threadIdx.x; i < B * in; i += blockDim.x) xs[i] = x[i];
+  if (lds) __syncthreads();
+  const float* xsrc = lds ? xs : x;
   const int lane = threadIdx.x % warpSize;
   const int waves = blockDim.x / warpSize;
   const int row = blockIdx.x * waves + threadIdx.x / warpSize;
   if (row >= out) return;
   const uint4* wr = reinterpret_cast<const uint4*>(w + static_cast<size_t>(row) * in);
-  float acc[16];
+  float acc[NB];
 #pragma unroll
-  for (int b = 0; b < 16; ++b) acc[b] = 0.0f;
+  for (int b = 0; b < NB; ++b) acc[b] = 0.0f;
   const int n8 = in / 8;
   for (int i = lane; i < n8; i += warpSize) {
     const uint4 v = wr[i];
@@ -234,16 +239,16 @@ __global__ void GemvHalfB(const __half* __restrict__ w, const float* __restrict_
       wf[2 * k] = f.x; wf[2 * k + 1] = f.y;
     }
 #pragma unroll
-    for (int b = 0; b < 16; ++b) {
+    for (int b = 0; b < NB; ++b) {
       if (b >= B) break;
-      const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(b) * in + i * 8);
+      const float4* xp = reinterpret_cast<const float4*>(xsrc + static_cast<size_t>(b) * in + i * 8);
       const float4 a = xp[0], c = xp[1];
       acc[b] += wf[0] * a.x + wf[1] * a.y + wf[2] * a.z + wf[3] * a.w +
                 wf[4] * c.x + wf[5] * c.y + wf[6] * c.z + wf[7] * c.w;
     }
   }
 #pragma unroll
-  for (int b = 0; b < 16; ++b) {
+  for (int b = 0; b < NB; ++b) {
     if (b >= B) break;
     float a = acc[b];
     for (int off = warpSize / 2; off > 0; off >>= 1) a += __shfl_down(a, off);
@@ -255,6 +260,19 @@ __global__ void GemvHalfB(const __half* __restrict__ w, const float* __restrict_
       *yp = r;
     }
   }
+}
+
+template <int MODE>
+void LaunchGemvB(const __half* w, const float* x, const float* bias, float* y, int out, int in, int B) {
+  const dim3 grid((out + 7) / 8), blk(256);
+  const std::size_t bytes = static_cast<std::size_t>(B) * in * sizeof(float);
+  const int lds = bytes <= 32768 ? 1 : 0;
+  const std::size_t sh = lds ? bytes : 0;
+  if (B <= 1) hipLaunchKernelGGL((GemvHalfB<MODE, 1>), grid, blk, sh, 0, w, x, bias, y, out, in, B, lds);
+  else if (B <= 2) hipLaunchKernelGGL((GemvHalfB<MODE, 2>), grid, blk, sh, 0, w, x, bias, y, out, in, B, lds);
+  else if (B <= 4) hipLaunchKernelGGL((GemvHalfB<MODE, 4>), grid, blk, sh, 0, w, x, bias, y, out, in, B, lds);
+  else if (B <= 8) hipLaunchKernelGGL((GemvHalfB<MODE, 8>), grid, blk, sh, 0, w, x, bias, y, out, in, B, lds);
+  else hipLaunchKernelGGL((GemvHalfB<MODE, 16>), grid, blk, sh, 0, w, x, bias, y, out, in, B, lds);
 }
 
 // x[r] = emb[tokens[r]] * sqrt(dim) + sinusoide(r + 1)
@@ -298,19 +316,26 @@ __global__ void GatherCacheKernel(const float* __restrict__ src, float* __restri
     d[i] = s[i];
 }
 
-// Por haz (un bloque de 256 hilos): logsumexp y K <= 16 mayores logits, con empates
-// resueltos por indice menor. Salida: lp[b*K+k] = logit - lse, id[b*K+k].
+// Top-K en dos fases. Fase 1 (TopKPartKernel, NPART bloques por haz): cada bloque
+// recorre su trozo del vocabulario y guarda su maximo, su suma de exp(v - maximo) y sus
+// K mayores logits. Fase 2 (TopKMergeKernel, un bloque por haz): une los trozos.
+// Empates: indice menor primero.
+constexpr int kTopParts = 16;
+
 __global__ void __launch_bounds__(256)
-TopKKernel(const float* __restrict__ logits, int vocab, int K, float* __restrict__ lp,
-           int* __restrict__ ids) {
+TopKPartKernel(const float* __restrict__ logits, int vocab, int K, float* __restrict__ pv,
+               int* __restrict__ pi, float* __restrict__ pmx, double* __restrict__ psum) {
   constexpr int MK = 16;
-  __shared__ float sv[256 * 4];
-  __shared__ int si[256 * 4];
+  __shared__ float sv[256];
+  __shared__ int si[256];
+  __shared__ double sd[256];
   __shared__ float red[256];
-  const float* lg = logits + static_cast<size_t>(blockIdx.x) * vocab;
-  const int tid = threadIdx.x;
+  const int beam = blockIdx.y, part = blockIdx.x, tid = threadIdx.x;
+  const float* lg = logits + static_cast<size_t>(beam) * vocab;
+  const int per = (vocab + kTopParts - 1) / kTopParts;
+  const int lo = part * per, hi = min(vocab, lo + per);
   float mx = -INFINITY;
-  for (int i = tid; i < vocab; i += 256) mx = fmaxf(mx, lg[i]);
+  for (int i = lo + tid; i < hi; i += 256) mx = fmaxf(mx, lg[i]);
   red[tid] = mx;
   __syncthreads();
   for (int off = 128; off > 0; off >>= 1) {
@@ -320,21 +345,19 @@ TopKKernel(const float* __restrict__ logits, int vocab, int K, float* __restrict
   mx = red[0];
   __syncthreads();
   double sum = 0.0;
-  for (int i = tid; i < vocab; i += 256) sum += exp(static_cast<double>(lg[i] - mx));
-  double* sd = reinterpret_cast<double*>(sv);  // 256 doubles
+  for (int i = lo + tid; i < hi; i += 256) sum += exp(static_cast<double>(lg[i] - mx));
   sd[tid] = sum;
   __syncthreads();
   for (int off = 128; off > 0; off >>= 1) {
     if (tid < off) sd[tid] += sd[tid + off];
     __syncthreads();
   }
-  const float lse = mx + static_cast<float>(log(sd[0]));
-  __syncthreads();
-  // lista local ordenada de K elementos por hilo
+  const int slot = beam * kTopParts + part;
+  if (tid == 0) { pmx[slot] = mx; psum[slot] = sd[0]; }
   float tv[MK];
   int ti[MK];
   int cnt = 0;
-  for (int i = tid; i < vocab; i += 256) {
+  for (int i = lo + tid; i < hi; i += 256) {
     const float v = lg[i];
     if (cnt == K && v <= tv[K - 1]) continue;
     int p = cnt < K ? cnt : K - 1;
@@ -342,12 +365,10 @@ TopKKernel(const float* __restrict__ logits, int vocab, int K, float* __restrict
     tv[p] = v; ti[p] = i;
     if (cnt < K) ++cnt;
   }
-  // fusion: K rondas; en cada una el hilo con mejor cabeza (valor mayor, indice menor) gana
   int head = 0;
   for (int k = 0; k < K; ++k) {
-    float bv = head < cnt ? tv[head] : -INFINITY;
-    int bi = head < cnt ? ti[head] : 0x7fffffff;
-    red[tid] = bv;
+    const float bv = head < cnt ? tv[head] : -INFINITY;
+    const int bi = head < cnt ? ti[head] : 0x7fffffff;
     sv[tid] = bv; si[tid] = bi;
     __syncthreads();
     for (int off = 128; off > 0; off >>= 1) {
@@ -358,12 +379,38 @@ TopKKernel(const float* __restrict__ logits, int vocab, int K, float* __restrict
       __syncthreads();
     }
     const float wv = sv[0]; const int wi = si[0];
-    if (tid == 0) {
-      lp[blockIdx.x * K + k] = wv - lse;
-      ids[blockIdx.x * K + k] = wi;
-    }
+    if (tid == 0) { pv[slot * K + k] = wv; pi[slot * K + k] = wi; }
     if (bi == wi && head < cnt) ++head;
     __syncthreads();
+  }
+}
+
+__global__ void TopKMergeKernel(int K, const float* __restrict__ pv, const int* __restrict__ pi,
+                                const float* __restrict__ pmx, const double* __restrict__ psum,
+                                float* __restrict__ lp, int* __restrict__ ids) {
+  if (threadIdx.x != 0) return;
+  const int beam = blockIdx.x;
+  float mx = -INFINITY;
+  for (int p = 0; p < kTopParts; ++p) mx = fmaxf(mx, pmx[beam * kTopParts + p]);
+  double sum = 0.0;
+  for (int p = 0; p < kTopParts; ++p)
+    sum += psum[beam * kTopParts + p] * exp(static_cast<double>(pmx[beam * kTopParts + p] - mx));
+  const float lse = mx + static_cast<float>(log(sum));
+  int head[kTopParts];
+  for (int p = 0; p < kTopParts; ++p) head[p] = 0;
+  for (int k = 0; k < K; ++k) {
+    float bv = -INFINITY;
+    int bi = 0x7fffffff, bp = 0;
+    for (int p = 0; p < kTopParts; ++p) {
+      if (head[p] >= K) continue;
+      const int slot = (beam * kTopParts + p) * K + head[p];
+      const float v = pv[slot];
+      const int i = pi[slot];
+      if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; bp = p; }
+    }
+    ++head[bp];
+    lp[beam * K + k] = bv - lse;
+    ids[beam * K + k] = bi;
   }
 }
 
@@ -929,6 +976,12 @@ public:
     if (!Alloc(&tk_lp_, 16 * 16) || hipMalloc(reinterpret_cast<void**>(&tk_id_), 16 * 16 * sizeof(int)) != hipSuccess)
       return false;
     owned_.push_back(tk_id_);
+    if (!Alloc(&tk_pv_, 16 * kTopParts * 16) || !Alloc(&tk_pmx_, 16 * kTopParts) ||
+        hipMalloc(reinterpret_cast<void**>(&tk_pi_), 16 * kTopParts * 16 * sizeof(int)) != hipSuccess ||
+        hipMalloc(reinterpret_cast<void**>(&tk_psum_), 16 * kTopParts * sizeof(double)) != hipSuccess)
+      return false;
+    owned_.push_back(tk_pi_);
+    owned_.push_back(tk_psum_);
     return true;
   }
 
@@ -963,8 +1016,8 @@ public:
                     int out, int in) {
       constexpr int threads = 256;
       const int per = threads / 32;
-      hipLaunchKernelGGL(GemvHalfB<decltype(mode)::value>, dim3((out + per - 1) / per),
-                         dim3(threads), 0, 0, w, x, bias, y, out, in, B);
+      (void)per; (void)threads;
+      LaunchGemvB<decltype(mode)::value>(w, x, bias, y, out, in, B);
     };
     using M0 = std::integral_constant<int, 0>;
     using M1 = std::integral_constant<int, 1>;
@@ -994,7 +1047,10 @@ public:
     }
     hipLaunchKernelGGL(LayerNormKernel, dim3(B), dim3(256), 0, 0, x_, fg_, fb_, t_, d);
     gemv(M0{}, emb_, t_, nullptr, logits_, ref_.vocab, d);
-    hipLaunchKernelGGL(TopKKernel, dim3(B), dim3(256), 0, 0, logits_, ref_.vocab, K, tk_lp_, tk_id_);
+    hipLaunchKernelGGL(TopKPartKernel, dim3(kTopParts, B), dim3(256), 0, 0, logits_, ref_.vocab, K,
+                       tk_pv_, tk_pi_, tk_pmx_, tk_psum_);
+    hipLaunchKernelGGL(TopKMergeKernel, dim3(B), dim3(32), 0, 0, K, tk_pv_, tk_pi_, tk_pmx_, tk_psum_,
+                       tk_lp_, tk_id_);
     lp_out->resize(static_cast<std::size_t>(B) * K);
     id_out->resize(static_cast<std::size_t>(B) * K);
     if (hipMemcpy(lp_out->data(), tk_lp_, lp_out->size() * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess ||
@@ -1016,8 +1072,9 @@ private:
   __half* emb_ = nullptr;
   float *fg_ = nullptr, *fb_ = nullptr, *x_ = nullptr, *t_ = nullptr, *q_ = nullptr,
         *ctx_ = nullptr, *mid_ = nullptr, *logits_ = nullptr;
-  int *tok_ = nullptr, *tk_id_ = nullptr;
-  float* tk_lp_ = nullptr;
+  int *tok_ = nullptr, *tk_id_ = nullptr, *tk_pi_ = nullptr;
+  float *tk_lp_ = nullptr, *tk_pv_ = nullptr, *tk_pmx_ = nullptr;
+  double* tk_psum_ = nullptr;
   std::vector<DevLayer> layers_;
   std::vector<float*> alt_k_, alt_v_;
   std::vector<void*> owned_;
@@ -1063,9 +1120,9 @@ bool Linear(const float* x, int rows, const Weight& w, const float* bias,
     const int threads = 256, per_block = threads / 32;
     for (int r0 = 0; r0 < rows; r0 += 16) {
       const int nb = std::min(16, rows - r0);
-      hipLaunchKernelGGL(GemvHalfB<0>, dim3((out + per_block - 1) / per_block), dim3(threads), 0, 0,
-                         dh, st.dx + static_cast<std::size_t>(r0) * in, db,
-                         st.dy + static_cast<std::size_t>(r0) * out, out, in, nb);
+      (void)per_block; (void)threads;
+      LaunchGemvB<0>(dh, st.dx + static_cast<std::size_t>(r0) * in, db,
+                     st.dy + static_cast<std::size_t>(r0) * out, out, in, nb);
     }
   } else if (rows == 1) {
     const int threads = 256;
@@ -1462,6 +1519,17 @@ namespace {
 bool EncLinear(DeviceState& st, const EncLin& l, const float* xd, int rows, float* yd, bool fp16_gemm) {
     const size_t nw = static_cast<size_t>(l.out) * l.in;
     const float* dw = nullptr;
+    if (l.w.half() && rows <= 64 && l.in % 8 == 0) {
+      // pocas filas: GEMV por lotes de 16, el peso fp16 se lee una vez por lote (fp32 de verdad)
+      const __half* dh = ResidentHalfW(st, l.w, nw);
+      if (dh == nullptr) { return false; }
+      const float* dbias = l.b != nullptr ? Resident(st, st.biases, l.b, static_cast<size_t>(l.out)) : nullptr;
+      if (l.b != nullptr && dbias == nullptr) { return false; }
+      for (int r0 = 0; r0 < rows; r0 += 16)
+        LaunchGemvB<0>(dh, xd + static_cast<size_t>(r0) * l.in, dbias,
+                       yd + static_cast<size_t>(r0) * l.out, l.out, l.in, std::min(16, rows - r0));
+      return true;
+    }
     if (l.w.half() && fp16_gemm && rows >= 16 && l.in % 8 == 0) {
       // GEMM fp16 con acumulacion fp32: pesos fp16 tal cual, activaciones a fp16.
       const __half* dh = ResidentHalfW(st, l.w, nw);
@@ -1678,6 +1746,50 @@ Stats GetStats() {
 }
 
 
+bool RunT2uEncoder(const std::vector<T2uEncLayerRef>& layers, const float* ln_g, const float* ln_b,
+                   int H, int heads, int ffn, float* hh, int N) {
+  if (H % 64 != 0 || heads * 64 != H || N <= 0) return false;
+  DeviceState& st = S();
+  std::lock_guard<std::mutex> lock(st.mu);
+  if (!EnsureInit(st)) return false;
+  auto F = [&](const float* p, size_t n) { return p == nullptr ? nullptr : Resident(st, st.biases, p, n); };
+  const size_t Nz = N, NH = Nz * H;
+  DevBuf h, tmp, tmp2, q, k, v, ctx, mid;
+  struct Need { DevBuf* b; size_t n; };
+  for (const Need& nd : std::initializer_list<Need>{{&h, NH}, {&tmp, NH}, {&tmp2, NH}, {&q, NH}, {&k, NH},
+                                                  {&v, NH}, {&ctx, NH}, {&mid, Nz * ffn}})
+    if (!nd.b->Alloc(nd.n)) return st.ok = false;
+  HIP_OK(hipMemcpy(h.p, hh, NH * sizeof(float), hipMemcpyHostToDevice));
+  bool good = true;
+  auto lin = [&](const EncLin& l, const float* xd, int rows, float* yd) {
+    if (good && !EncLinear(st, l, xd, rows, yd, false)) good = false;
+  };
+  auto ln = [&](const float* x, const float* g, const float* b, float* y) {
+    const float *dg = F(g, H), *db = F(b, H);
+    if (dg == nullptr || db == nullptr) { good = false; return; }
+    hipLaunchKernelGGL(LayerNormRowsKernel, dim3(N), dim3(256), 0, 0, x, dg, db, y, H);
+  };
+  auto grid = [](size_t n) { return dim3(static_cast<unsigned>((n + 255) / 256)); };
+  for (const T2uEncLayerRef& L : layers) {
+    ln(h.p, L.sa_g, L.sa_b, tmp.p);
+    lin(L.sa.q, tmp.p, N, q.p); lin(L.sa.k, tmp.p, N, k.p); lin(L.sa.v, tmp.p, N, v.p);
+    hipLaunchKernelGGL(AttnFlashKernel, dim3((N + 15) / 16, heads), dim3(256), 0, 0, q.p, k.p, v.p, N, N,
+                       H, 0, 0, static_cast<const float*>(nullptr), 0, 0, ctx.p);
+    lin(L.sa.o, ctx.p, N, tmp2.p);
+    hipLaunchKernelGGL(AddScaledKernel, grid(NH), dim3(256), 0, 0, h.p, tmp2.p, NH, 1.0f);
+    ln(h.p, L.ffn_g, L.ffn_b, tmp.p);
+    lin(L.ffn.up, tmp.p, N, mid.p);
+    hipLaunchKernelGGL(ReluKernel, grid(Nz * ffn), dim3(256), 0, 0, mid.p, Nz * ffn);
+    lin(L.ffn.down, mid.p, N, tmp2.p);
+    hipLaunchKernelGGL(AddScaledKernel, grid(NH), dim3(256), 0, 0, h.p, tmp2.p, NH, 1.0f);
+  }
+  ln(h.p, ln_g, ln_b, tmp.p);
+  if (!good) return st.ok = false;
+  HIP_OK(hipMemcpy(hh, tmp.p, NH * sizeof(float), hipMemcpyDeviceToHost));
+  HIP_OK(hipGetLastError());
+  return true;
+}
+
 bool RunT2uDecoder(const T2uRef& r, const float* h0, int T, std::vector<int>* units) {
   const int H = r.hidden;
   if (H % 64 != 0 || r.heads * 64 != H || T <= 0) return false;
@@ -1764,9 +1876,8 @@ bool DecoderPrefill(const DecoderRef& r, int Sl, const float* enc, const int* to
     if (rows < 0) rows = N;
     for (int r0 = 0; r0 < rows; r0 += 16) {
       const int nb = std::min(16, rows - r0);
-      hipLaunchKernelGGL(GemvHalfB<decltype(mode)::value>, dim3((out + 7) / 8), dim3(256), 0, 0, w,
-                         in + static_cast<std::size_t>(r0) * inn, bias,
-                         y + static_cast<std::size_t>(r0) * out, out, inn, nb);
+      LaunchGemvB<decltype(mode)::value>(w, in + static_cast<std::size_t>(r0) * inn, bias,
+                                         y + static_cast<std::size_t>(r0) * out, out, inn, nb);
     }
   };
   using M0 = std::integral_constant<int, 0>;

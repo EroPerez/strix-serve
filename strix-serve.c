@@ -583,6 +583,18 @@ static const char *modality_of(const char *s) { /* NULL si no es modalidad */
   return NULL;
 }
 
+/* modalidad de los modelos del catalogo de gufo que no son de texto */
+static const char *catalog_modality(const char *id) {
+  static const struct { const char *prefix, *mod; } CATALOG[] = {
+    {"embeddinggemma", "embedding"}, {"qwen3-reranker", "rerank"},
+    {"qwen3-asr", "asr"}, {"qwen3-tts", "tts"}, {"qwen-image", "image"},
+    {"minimax-h3", "video"}, {"yue2", "audio-generation"}, {NULL, NULL}};
+  int i;
+  for (i = 0; CATALOG[i].prefix; i++)
+    if (has_prefix(id, CATALOG[i].prefix)) return CATALOG[i].mod;
+  return "llm";
+}
+
 static const Modality *modality_info(const char *mod) {
   int i;
   for (i = 0; MODALITIES[i].name; i++)
@@ -3063,7 +3075,11 @@ static void cmd_install(int argc, char **argv) {
   args[1] = "install";
   args[2] = id;
   rc = gufo_cli(3, (char **)args);
-  if (rc == 0) printf("Activalo con: strix-serve use %s\n", id);
+  if (rc == 0) {
+    const char *mod = catalog_modality(id);
+    if (is_llm(mod)) printf("Activalo con: strix-serve use %s\n", id);
+    else printf("Activalo junto al LLM con: strix-serve add %s %s\n", mod, id);
+  }
   exit(rc);
 }
 

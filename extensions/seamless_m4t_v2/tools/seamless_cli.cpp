@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <algorithm>
 #include <iostream>
 #include <iterator>
 #include <sstream>
@@ -108,7 +110,8 @@ int main(int argc, char** argv) {
       std::vector<float> enc;
       std::vector<int> ids;
       if (!model->Encode(in, &enc, &error) ||
-          !model->Generate(enc.data(), static_cast<int>(in.size()), {Tokenizer::kEos, tl}, 256, &ids, &error)) {
+          !model->Generate(enc.data(), static_cast<int>(in.size()), {Tokenizer::kEos, tl}, 256, &ids, &error,
+                            std::getenv("SEAMLESS_M4T_NUM_BEAMS") ? std::max(1, std::atoi(std::getenv("SEAMLESS_M4T_NUM_BEAMS"))) : 1)) {
         std::printf("ERR %s\n", error.c_str());
         continue;
       }

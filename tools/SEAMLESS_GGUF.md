@@ -1,13 +1,13 @@
 # SeamlessM4T v2 → GGUF
 
-`seamless_to_gguf.py` convierte `facebook/seamless-m4t-v2-large` (safetensors de
-Hugging Face) a GGUF. Solo necesita Python 3 y numpy.
+`seamless_to_gguf.py` converts `facebook/seamless-m4t-v2-large` (Hugging Face
+safetensors) to GGUF. It only needs Python 3 and numpy.
 
-> **Licencia:** los pesos son CC-BY-NC 4.0 (solo uso no comercial, con atribución).
-> El GGUF es una copia de los pesos y hereda esa licencia, que va en
-> `general.license`. El código del conversor no cambia la licencia del modelo.
+> **License:** the weights are CC-BY-NC 4.0 (non-commercial use only, with attribution).
+> The GGUF is a copy of the weights and inherits that license, which is stored in
+> `general.license`. The converter's code does not change the model's license.
 
-## Uso
+## Usage
 
     hf download facebook/seamless-m4t-v2-large \
       model-00001-of-00002.safetensors model-00002-of-00002.safetensors \
@@ -18,35 +18,36 @@ Hugging Face) a GGUF. Solo necesita Python 3 y numpy.
     python3 -I tools/seamless_to_gguf.py convert SRC OUT.gguf --type f16   # f32 | f16 | q8_0
     python3 -I tools/seamless_to_gguf.py verify  SRC OUT.gguf
 
-## Resultado (probado el 23-12-2026)
+## Result (tested on 2026-12-23)
 
-| Tipo | Tamaño | Tensores | Error máximo |
+| Type | Size | Tensors | Max error |
 |---|---|---|---|
-| f16 | 4,39 GiB | 2232 (1474 F32, 758 F16) | 3e-8 (solo el redondeo a F16) |
-| q8_0 | 2,59 GiB | 2232 (1474 F32, 86 F16, 672 Q8_0) | 0,031 |
+| f16 | 4.39 GiB | 2232 (1474 F32, 758 F16) | 3e-8 (F16 rounding only) |
+| q8_0 | 2.59 GiB | 2232 (1474 F32, 86 F16, 672 Q8_0) | 0.031 |
 
-Se convierte en unos 5 segundos con los pesos ya en caché de disco.
+Conversion takes about 5 seconds with the weights already in the disk cache.
 
-## Qué contiene
+## What it contains
 
-- **Tensores:** los 2232 con sus nombres de Hugging Face, sin renombrar ni fusionar.
-  Vectores, vocoder y predictores de duración se quedan en F32. Ningún tensor tiene
-  más de 3 dimensiones.
-- **Metadatos** (prefijo `seamless_m4t_v2.`): la configuración y el preprocesado,
-  el vocabulario de texto (256 102 piezas, con los tokens de idioma), el vocabulario
-  de caracteres, los tokens especiales, las tablas de idiomas (decodificador de texto,
-  T2U y vocoder) y los modelos sentencepiece originales como bytes.
+- **Tensors:** all 2232, with their Hugging Face names, not renamed or fused. Vectors,
+  the vocoder and the duration predictors stay in F32. No tensor has more than 3
+  dimensions.
+- **Metadata** (prefix `seamless_m4t_v2.`): the configuration and preprocessing, the
+  text vocabulary (256,102 pieces, including the language tokens), the character
+  vocabulary, the special tokens, the language tables (text decoder, T2U and vocoder)
+  and the original sentencepiece models as bytes.
 
-## Qué verifica `verify` y qué no
+## What `verify` checks, and what it does not
 
-Comprueba que cada tensor del GGUF coincide con el original (forma, alineación y
-valores dentro del error esperado del tipo). **No** comprueba que el modelo traduzca
-bien: para eso hace falta un motor de inferencia, que todavía no existe. Tampoco se
-ha comprobado la tokenización contra `sentencepiece`, que no está instalado.
+It checks that every tensor in the GGUF matches the original (shape, alignment and
+values within the type's expected error). It does **not** check that the model
+translates well; that is covered by the inference engine in
+`extensions/seamless_m4t_v2`, whose `tools/verify_pipeline.sh` compares tokenization,
+text, speech-to-text, T2U units and waveforms against `transformers` (see that README).
 
-## Qué falta para la extensión de Gufo
+## Using the GGUF
 
-Una extensión C++ (plantilla `examples/extension_template` de Gufo) que lea este
-GGUF e implemente: encoder de voz w2v-BERT 2.0, encoder y decodificador de texto,
-modelo de texto a unidades (T2U) y vocoder HiFi-GAN. Gufo no tiene endpoint de
-traducción de voz; habría que elegir uno (por ejemplo `/v1/audio/translations`).
+The Gufo extension in `extensions/seamless_m4t_v2` reads this GGUF and implements the
+w2v-BERT 2.0 speech encoder, the text encoder and decoder, the text-to-unit model (T2U)
+and the HiFi-GAN vocoder, exposing speech to text and text to speech. Gufo has no
+speech-to-speech capability, so that path is served by `tools/seamless_server`.

@@ -1,122 +1,289 @@
-# seamless_m4t_v2: extensión de Gufo
+# seamless_m4t_v2: Gufo extension
 
-Proveedores de voz de Gufo para SeamlessM4T v2 large, a partir del GGUF que genera
+Speech providers for Gufo that run SeamlessM4T v2 large from the GGUF produced by
 `tools/seamless_to_gguf.py`:
 
-* `seamless-m4t-v2` (reconocimiento de voz, `/v1/audio/transcriptions`): voz a texto,
-  transcripción o traducción a otro idioma.
-* `seamless-m4t-v2-tts` (síntesis, `/v1/audio/speech`): texto a voz, con traducción
-  opcional (texto a voz en otro idioma).
+* `seamless-m4t-v2` (speech recognition, `/v1/audio/transcriptions`): speech to text,
+  either transcription or translation into another language.
+* `seamless-m4t-v2-tts` (speech synthesis, `/v1/audio/speech`): text to speech, with
+  optional translation (text to speech in another language).
 
-La inferencia está escrita en C++ propio (sin ggml ni torch): tokenizador, encoder de
-voz, codificador/decodificador de texto, T2U y vocoder. Con GPU AMD se acelera con HIP.
+Inference is written in plain C++ (no ggml, no torch): tokenizer, speech encoder, text
+encoder/decoder, T2U and vocoder. On AMD GPUs it is accelerated with HIP.
 
-> Los pesos de SeamlessM4T v2 son CC-BY-NC 4.0 (solo uso no comercial). El código de
-> esta extensión es MIT (ver `LICENSE`).
+> SeamlessM4T v2 weights are CC-BY-NC 4.0 (non-commercial use only). The code of this
+> extension is MIT (see `LICENSE`).
 
-## Estado
+## Status
 
-| Parte | Estado |
+| Component | Status |
 |---|---|
-| Tokenizador SentencePiece BPE + normalización `nmt_nfkc` (tabla precompilada del modelo) | hecho; 614 cadenas idénticas a sentencepiece |
-| Extractor fbank + encoder de voz w2v-BERT 2.0 (24 capas conformer + adaptador x8) | hecho, verificado capa a capa |
-| Codificador y decodificador de texto NLLB (24 + 24 capas, caché KV, búsqueda voraz) | hecho; 11 casos idénticos token a token |
-| T2U (codificador 6 capas + predictor de duración + decodificador no autorregresivo) | hecho; unidades idénticas |
-| Vocoder HiFi-GAN de unidades (CodeHiFiGAN) | hecho; onda con error RMS relativo < 2e-5 |
-| GPU (HIP): capas lineales, atención y decodificador residente | hecho, ver abajo |
+| SentencePiece BPE tokenizer + `nmt_nfkc` normalization (the model's precompiled table) | done; 614 strings identical to sentencepiece |
+| fbank features + w2v-BERT 2.0 speech encoder (24 conformer layers + x8 adapter) | done, verified layer by layer |
+| NLLB text encoder and decoder (24 + 24 layers, KV cache, greedy and beam search) | done; 22 cases identical token by token (11 greedy, 11 with 5 beams) |
+| T2U (6-layer encoder + duration predictor + non-autoregressive decoder) | done; units identical |
+| HiFi-GAN unit vocoder (CodeHiFiGAN) | done; waveform relative RMS error < 2e-5 |
+| GPU (HIP): resident speech encoder (fp16 GEMM), resident text decoder, vocoder, attention | done, see Benchmarks |
+| Beam search (`SEAMLESS_M4T_NUM_BEAMS`), same algorithm as transformers 5.x | done; verified against `num_beams=5` |
+| Long-audio chunking for speech to text (`SEAMLESS_M4T_CHUNK_SECONDS`, default 10 s) | done; own design, not comparable to transformers |
+| Host memory: F16 weights stay memory-mapped (no fp32 expansion) when a GPU is used | done; RSS 13.5 GB → ~0.6 GB at load |
 
-### Qué se expone en Gufo
+### What is exposed in Gufo
 
-* **Voz a texto** (`/v1/audio/transcriptions`): el parámetro `language` es el idioma
-  de **salida**. Si coincide con el hablado es una transcripción; si no, una
-  traducción. Acepta `es`, `spa`, `Spanish`, `es-MX`... Sin `language` se usa
-  `SEAMLESS_M4T_DEFAULT_LANGUAGE` o `eng` (el modelo no detecta el idioma hablado).
-* **Texto a voz** (`/v1/audio/speech`): `language` = idioma del texto (por defecto
-  inglés); `voice` = idioma de salida y hablante opcional, p. ej. `spa`, `fra:12`
-  (0-199) o `same` (el mismo idioma). Devuelve WAV a 16 kHz.
-* **Voz a voz** no tiene endpoint en Gufo (la API de extensiones no define una
-  capacidad de traducción de voz a voz). Está implementada y verificada en la
-  biblioteca (`SeamlessModel::SpeechToSpeech`) y en `tools/seamless_cli s2st`.
+* **Speech to text** (`/v1/audio/transcriptions`): the `language` parameter is the
+  **output** language. If it matches the spoken language the result is a transcription,
+  otherwise a translation. Accepts `es`, `spa`, `Spanish`, `es-MX`... Without
+  `language`, `SEAMLESS_M4T_DEFAULT_LANGUAGE` or `eng` is used (the model does not
+  detect the spoken language). Audio longer than ~12 s is cut at the quietest point of
+  the last 5 s of each 10 s chunk and the texts are joined (`SEAMLESS_M4T_CHUNK_SECONDS`,
+  `0` disables); the limit is now 3600 s. `SEAMLESS_M4T_NUM_BEAMS=N` (1-16) turns on beam
+  search for every request (Gufo has no per-request parameter for it).
+* **Text to speech** (`/v1/audio/speech`): `language` = language of the text (English
+  by default); `voice` = output language plus an optional speaker, e.g. `spa`,
+  `fra:12` (0-199) or `same` (same language). Returns 16 kHz WAV.
+* **Speech to speech**: Gufo has no capability or endpoint for it. Passing the source
+  audio as `reference_audio` to `/v1/audio/speech` was tried and is **not possible**:
+  Gufo requires a non-empty `input` and treats reference audio as voice cloning (it asks
+  for `reference_text`). Hence the separate `tools/seamless_server` (below). It is also
+  available in the library (`SeamlessModel::SpeechToSpeech`) and in
+  `tools/seamless_cli s2st`.
 
-Ejemplo:
+Example:
 
     curl -s http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
       -d '{"model":"seamless-m4t-v2-tts","input":"Hello, how are you today?",
-           "voice":"spa","language":"en","response_format":"wav"}' -o hola.wav
+           "voice":"spa","language":"en","response_format":"wav"}' -o hello.wav
 
-### Límites conocidos
+### Speech-to-speech server (outside Gufo)
 
-* Solo búsqueda voraz (como `generate` por defecto de transformers), máximo 256
-  tokens nuevos.
-* Una cadena de entrada por petición; los audios se limitan a 300 s (el encoder usa
-  atención completa; el modo por trozos de transformers no se implementa).
-* El conteo de caracteres de T2U usa una aproximación de `str.isalpha/isnumeric`
-  para piezas de un solo carácter no latinas (`src/t2u.cpp`); solo afecta a la
-  duración de signos de puntuación raros.
-* La carga convierte los pesos a float32 en RAM (~13,5 GB de RSS). Con GPU hay una
-  segunda copia en el dispositivo (fp32 para hipBLAS y fp16 para el decodificador).
-* La GPU se descarta sola ante cualquier error de HIP, `SEAMLESS_M4T_GPU=0` la
-  desactiva y `SEAMLESS_M4T_GPU_DECODER=0` solo apaga el decodificador residente.
+    MAIN=seamless_server tools/build_cli_gpu.sh ./seamless_server   # or build_cli.sh (CPU)
+    ./seamless_server MODEL.gguf --port 8095                         # 127.0.0.1 only by default
 
-## Verificación contra transformers
+    # WAV in the body (or multipart with `file`); language = output language
+    curl -s "http://127.0.0.1:8095/v1/audio/speech-to-speech?language=spa&speaker=0" \
+      -H 'Content-Type: audio/wav' --data-binary @input.wav -o output.wav
+    curl -s "http://127.0.0.1:8095/v1/audio/translations?language=fra" --data-binary @input.wav   # JSON {"text":...}
+    # add &beams=5 to either endpoint for beam search
 
-`tools/verify_pipeline.sh` genera los datos dorados con `SeamlessM4Tv2Model` (F32, sin
-red), compila `tools/seamless_cli` con el compilador de la imagen de Gufo y compara
-todo: tokenizador (14 casos + 600 cadenas al azar contra sentencepiece), texto a texto
-(6 pares), voz a texto (5), y texto a voz y voz a voz (4: ids, unidades y onda).
+It returns a 16 kHz mono WAV; the translated text is in the `X-Text` header
+(URL-escaped). It accepts PCM16/24 or float32 WAV at any sample rate and channel count
+(converted to 16 kHz mono), up to 300 s for speech to speech and 3600 s for
+`/translations` (which chunks long audio). It serves one request at a time and has no
+authentication: do not expose it outside the machine. Measured on GPU: 6 s of audio in
+~0.8 s once warm (encoder 0.09 s, decoder 0.37 s, T2U 0.2 s, vocoder 0.11 s). It does
+not go through Gufo, LiteLLM or Open WebUI.
 
-    tools/verify_pipeline.sh MODELO_HF MODELO.gguf carpeta_con_es_en_short.wav          # CPU
-    tools/verify_pipeline.sh MODELO_HF MODELO.gguf carpeta_con_es_en_short.wav --gpu    # GPU
+### Known limits
 
-Resultado medido (GGUF F16, Gufo 0.44.0, Ryzen AI Max+ 395 / Radeon 8060S), CPU y GPU:
-**0 fallos**. Ids de texto y unidades idénticos; onda con error RMS relativo
-1e-6 a 2e-6 en CPU y 5e-6 a 1e-5 en GPU. Ejemplos: «Hola, ¿cómo estás hoy? Espero que
-todo vaya bien.» (eng→spa), «I'd like a glass of water, please.» (deu→eng), «非常感谢
-您的帮助.» (eng→cmn). Ida y vuelta: la voz sintetizada se transcribe de nuevo al texto
-original.
+* At most 256 new tokens per chunk. Beam search uses `length_penalty = 1.0` and
+  `early_stopping = False` (the transformers defaults); no sampling, no other logits
+  processors.
+* One input string per request. Speech to speech is not chunked (limit 300 s).
+* Chunking is our own design (transformers does not chunk). It helps a lot on long
+  inputs (a 41 s concatenation of six clips collapsed into a repetition loop without it
+  and was transcribed in full with 10 s chunks), but cuts can still fall inside a
+  sentence and the model is sentence-level, so no WER claim is made.
+* T2U character counts use an approximation of `str.isalpha/isnumeric` for single
+  non-Latin characters (`src/t2u.cpp`); it only affects the duration of rare
+  punctuation marks.
+* With a GPU and an **F16** GGUF the weights are not expanded on the host: the GPU
+  uploads the memory-mapped fp16 tensors as they are. F32 and Q8_0 GGUFs, and CPU-only
+  runs, still expand to float32 in RAM (~13.5 GB RSS for the F16 model).
+* The speech encoder runs its matrix products in fp16 with fp32 accumulation on the GPU
+  (see Correctness). Beam search is not batched: each beam re-reads the decoder weights,
+  so 5 beams cost ~5× greedy per token.
+* The GPU is dropped automatically on any HIP error. Switches: `SEAMLESS_M4T_GPU=0` (all),
+  `SEAMLESS_M4T_GPU_DECODER=0`, `SEAMLESS_M4T_GPU_ENCODER=0`, `SEAMLESS_M4T_GPU_VOCODER=0`,
+  `SEAMLESS_M4T_FP16_GEMM=0` (encoder products in fp32), `SEAMLESS_M4T_LAZY_WEIGHTS=0`
+  (expand weights on the host).
 
-`tools/verify_encoder.sh` sigue comparando el encoder de voz etapa por etapa (fbank,
-24 capas, adaptador) con `SeamlessM4Tv2SpeechEncoder`:
+## Verification against transformers
 
-    tools/verify_encoder.sh MODELO_HF MODELO.gguf audio.wav        # F16
-    tools/verify_encoder.sh MODELO_HF MODELO-q8_0.gguf audio.wav --q8
+`tools/verify_pipeline.sh` generates golden data with `SeamlessM4Tv2Model` (F32,
+offline), builds `tools/seamless_cli` with the compiler from the Gufo image and compares
+everything: tokenizer (14 cases + 600 random strings against sentencepiece), text to
+text (6 pairs, greedy and 5 beams), speech to text (5, greedy and 5 beams), and text to
+speech and speech to speech (4: ids, units and waveform).
 
-| Pesos | Error relativo RMS de la salida del encoder | Coseno |
-|---|---|---|
-| F16 | 2,7e-6 (ruido de float32) | 1,000000 |
-| Q8_0 | 7,0e-3 | 0,99998 |
+    tools/verify_pipeline.sh HF_MODEL_DIR MODEL.gguf dir_with_es_en_short.wav          # CPU
+    tools/verify_pipeline.sh HF_MODEL_DIR MODEL.gguf dir_with_es_en_short.wav --gpu    # GPU
 
-Ambos scripts necesitan podman, la imagen de Gufo y una imagen con torch +
-transformers + sentencepiece (`REF_IMAGE`, por defecto `localhost/seamless-m4t-api:latest`).
-`tools/seamless_cli` (`tokenize`, `t2tt`, `s2tt`, `t2st`, `s2st`, `tensors`) se compila
-con `tools/build_cli.sh` (CPU) o `tools/build_cli_gpu.sh` (HIP) y no depende de Gufo.
+`tools/verify_encoder.sh` compares the speech encoder stage by stage (fbank, 24 layers,
+adapter) with `SeamlessM4Tv2SpeechEncoder`:
 
-Variables de depuración: `SEAMLESS_M4T_DUMP_DIR=/ruta` (etapas del encoder como float32
-crudo), `SEAMLESS_M4T_PROFILE=1` (tiempo por categoría), `SEAMLESS_M4T_THREADS=N`.
+    tools/verify_encoder.sh HF_MODEL_DIR MODEL.gguf audio.wav        # F16
+    tools/verify_encoder.sh HF_MODEL_DIR MODEL-q8_0.gguf audio.wav --q8
 
-## Rendimiento
+Both scripts need podman, the Gufo image and an image with torch + transformers +
+sentencepiece (`REF_IMAGE`, default `localhost/seamless-m4t-api:latest`).
+`tools/seamless_cli` (`tokenize`, `t2tt`, `s2tt`, `t2st`, `s2st`, `tensors`) is built
+with `tools/build_cli.sh` (CPU) or `tools/build_cli_gpu.sh` (HIP) and does not depend on
+Gufo. Results are in the next section.
 
-Radeon 8060S (gfx1151) frente a 16 hilos de CPU, mismo modelo F16:
+Debug variables: `SEAMLESS_M4T_DUMP_DIR=/path` (encoder stages as raw float32; this
+forces the CPU encoder unless `SEAMLESS_M4T_GPU_ENCODER=force`, which dumps only the
+final output), `SEAMLESS_M4T_PROFILE=1` (time per category), `SEAMLESS_M4T_THREADS=N`,
+`SEAMLESS_M4T_BEAM_DEBUG=1` (beam search trace).
 
-| Operación | CPU | GPU |
-|---|---|---|
-| Decodificación de texto | ~74 ms/token | ~12 ms/token |
-| Voz a texto, audio de 5 s (end to end, HTTP) | ~2,4 s | ~0,7 s |
-| Encoder de voz, 62 s de audio | 14 s | 4,1 s |
-| Texto a voz, frase corta (T2U + vocoder) | ~0,35 s | ~0,35 s |
+## Tests and benchmarks
 
-La primera petición tras cargar incluye subir los pesos a la GPU. En la GPU las
-capas lineales usan hipBLAS (fp32) y la atención un kernel propio tipo flash; el
-decodificador de texto es residente (pesos fp16, caché KV y todos los kernels en una
-sola cola, solo vuelve el id del token). Lo que sigue en la CPU: fbank, normalizaciones,
-convolución depthwise y las operaciones elementwise del encoder.
+Everything below was measured on one machine: AMD Ryzen AI Max+ 395 (16 cores / 32
+threads), Radeon 8060S (gfx1151), ~31 GB system RAM, Gufo 0.44.0 (extension API
+0.3.122), F16 GGUF. Reference data comes from HuggingFace `transformers`
+(`SeamlessM4Tv2Model`, F32, offline; greedy and `num_beams=5`), generated by
+`tools/reference_generate.py`. Timings are single runs, not averages, so expect a few
+percent of noise; "first" means the first request after load (it includes uploading
+weights to the GPU).
 
-## Construir e instalar
+### Correctness against transformers
 
-La imagen de Gufo ya trae el compilador, CMake y el SDK; no hay que instalar nada en
-el equipo. Probado con Gufo 0.44.0 (API de extensiones 0.3.122).
+Run with `tools/verify_pipeline.sh` (CPU and `--gpu`). Both builds: **0 failures**.
 
-    EXT=$HOME/.local/share/gufo/extensions        # o el directorio de extensiones de tu motor
+| Stage | Cases | Criterion | Result |
+|---|---|---|---|
+| Tokenizer (SentencePiece BPE + `nmt_nfkc`) | 14 hand-written + 600 random strings in the script (3000 in an earlier ad-hoc run) | identical ids to `sentencepiece` | all identical |
+| Text to text (T2TT) | 6 pairs (eng→spa, spa→eng, eng→fra, deu→eng, eng→cmn, spa→por) | identical token ids | all identical |
+| Text to text, 5 beams | the same 6 pairs | identical token ids | all identical (HF beam search differs from greedy in 1 of 6: spa→por) |
+| Speech to text (S2TT / ASR) | 5 (es→eng, en→eng, short clip, es→spa, en→spa) | identical token ids | all identical |
+| Speech to text, 5 beams | the same 5 | identical token ids | all identical (differs from greedy in 3 of 5) |
+| Text to speech (T2ST) | 2 | text ids, unit ids, waveform | ids and units identical; waveform rel. RMS 2.0e-6 / 9.1e-7 (CPU), 8.8e-6 / 6.0e-6 (GPU, GPU vocoder) |
+| Speech to speech (S2ST) | 2 | text ids, unit ids, waveform | ids and units identical; waveform rel. RMS 1.9e-6 / 1.7e-6 (CPU), 1.1e-5 / 1.1e-5 (GPU) |
+| Speech encoder, stage by stage (`tools/verify_encoder.sh`) | 1 clip, 24 layers | rel. RMS vs `SeamlessM4Tv2SpeechEncoder` | fbank 7.4e-8, final output 2.7e-6 (F16); 7.0e-3 (Q8_0) |
+
+GPU speech-encoder precision: the GPU encoder multiplies in fp16 (weights are F16
+already; activations are rounded to fp16, accumulation is fp32). Compared with the CPU
+fp32 encoder on one clip, the final output has relative RMS error 1.6e-3 (cosine
+0.9999988), between the F16 (2.7e-6) and Q8_0 (7e-3) figures above, and every
+token-for-token check still passes. `SEAMLESS_M4T_FP16_GEMM=0` keeps those products in
+fp32 (encoder 0.17 s instead of 0.09 s for a 5 s clip).
+
+Waveform lengths (full and trimmed) also match exactly (e.g. 20480, 19520, 93760 and
+51840 samples). Example outputs: "Hola, ¿cómo estás hoy? Espero que todo vaya bien."
+(eng→spa), "I'd like a glass of water, please." (deu→eng), "非常感谢您的帮助."
+(eng→cmn).
+
+Bugs these checks caught during development: ffmpeg WAVs have a 78-byte header, not 44
+(the loader now walks the RIFF chunks); consecutive unknown characters must collapse
+into a single `<unk>` (116 of 3000 random strings failed before the fix).
+
+### End-to-end tests through the real Gufo server
+
+The extension was built with `gufo extension install` and loaded in `gufo serve asr` /
+`gufo serve tts` (container, GPU devices passed through).
+
+| Request | Result |
+|---|---|
+| ASR, Spanish clip, `language=es` | HTTP 200, correct transcript |
+| ASR, same clip, `language=en` | HTTP 200, English translation |
+| ASR, English clip, `language=fr` | HTTP 200, French translation |
+| ASR, no `language` | HTTP 200, English output (default) |
+| ASR, `language=xx` | HTTP 400 (`invalid_transcription_request`) |
+| ASR, 8 ms clip | HTTP 400, "audio shorter than 25 ms" |
+| ASR, 8 kHz stereo MP3 | HTTP 200 (downmixed and resampled by Gufo) |
+| ASR, 62 s clip | HTTP 200, chunked into 10 s pieces, full transcript (ten repetitions of the phrase) |
+| TTS, `voice=same`, `spa` and default voice | HTTP 200, 16 kHz mono WAV |
+| TTS, unknown voice | HTTP 400 |
+| Round trip: synthesized WAV fed back to ASR | original text recovered ("Hello, how are you today?", "Hola, ¿cómo estás hoy?") |
+| `reference_audio` on `/v1/audio/speech` for speech to speech | **not possible**: HTTP 400 (`missing_input`, then `missing_reference_text`); Gufo treats it as voice cloning |
+
+Beam search through Gufo (`SEAMLESS_M4T_NUM_BEAMS=5`): HTTP 200, same texts as the
+verified CLI (e.g. en→es "Hola, es una prueba corta del codificador de voz ...").
+
+Standalone `tools/seamless_server` (speech to speech, GPU): WAV body and multipart
+upload both work; `beams=5` works; `language=xx` and a non-WAV body return clear errors; the translated
+WAVs transcribed back to the expected text.
+
+### Benchmarks
+
+**Text decoder (greedy, KV cache), 25 tokens.**
+
+| Implementation | Time per token |
+|---|---|
+| CPU, 16 threads (AVX-512 build via `target_clones`) | ~74 ms |
+| GPU, only linear layers offloaded (fp32 hipBLAS, host↔device copies) | 45–53 ms |
+| GPU, resident decoder (fp16 weights, fp32 math, KV cache on device) | ~11.5 ms (289 ms for 25 tokens) → ~6.4× faster than CPU |
+
+**Speech encoder (24 conformer layers + adapter).**
+
+| Audio | CPU | GPU: matrix products + attention only | GPU: resident, fp32 products | GPU: resident, fp16 products (default) |
+|---|---|---|---|---|
+| 6.3 s (`en.wav`) | ~0.5 s | 0.35–0.43 s | 0.17 s | **0.09 s** |
+| 62 s | 14 s (GEMM 3 s, attention 10 s) | 4.1 s (GEMM 2.1–2.4 s, attention 0.8–0.9 s) | 2.0–2.3 s | **1.4 s** |
+
+History of the 62 s case: a first GPU attention kernel (one block per query) was slower
+than the CPU (17–20 s); a tiled online-softmax kernel (64-key tiles in LDS) took attention
+from ~14 s to ~0.9 s; keeping all 24 layers, the adapter and the final norm on the
+device removed the host↔device copies and CPU layer norms; fp16 products with fp32
+accumulation roughly halved the rest. What remains for 62 s is mostly attention.
+
+**HTTP ASR through Gufo, GPU, greedy** (`encoder_ms` / `decoder_ms` from the server log).
+
+| Request | Total | Encoder | Decoder | Tokens |
+|---|---|---|---|---|
+| 5.1 s clip, first | 922 ms | 437 ms | 481 ms | 23 |
+| 5.1 s clip, warm | 414 ms | 98 ms | 313 ms | 23 |
+| 6.3 s clip → French | 401 ms | 94 ms | 305 ms | 24 |
+| 62.6 s clip (7 chunks of ≤10 s, 255 tokens) | 4.2 s | 995 ms | 3147 ms | 255 |
+| 41.5 s, six clips joined (chunked) | 2.2 s | 668 ms | 1507 ms | 123 |
+
+For comparison, the previous version (host-expanded weights, GPU products only) took
+672 ms warm for the 5.1 s clip and 3.6 s for the 62.6 s clip with its text collapsed to
+one sentence (no chunking).
+
+**Beam search (`SEAMLESS_M4T_NUM_BEAMS=5`, GPU), 5.1 s clip:** 1.7 s total warm
+(decoder 1.65 s for 23 tokens, ~71 ms/token vs ~13 ms greedy) because each beam runs its
+own decoder step. Batching the beams into one pass over the weights is the obvious next
+optimization.
+
+**Speech to speech (`seamless_server`, GPU), 6.3 s input → Spanish, 290 units:**
+
+| Run | Encoder | Decoder | T2U | Vocoder | Wall (HTTP) |
+|---|---|---|---|---|---|
+| first | 554 ms | 491 ms | 262 ms | 120 ms | 1.4 s |
+| warm | 91 ms | 374 ms | 214 ms | 113 ms | **0.8 s** |
+
+Before the GPU vocoder and the resident encoder the warm run was 1.8 s (encoder 326 ms,
+vocoder 874 ms). The vocoder runs entirely on the device: direct convolutions for the
+narrow layers and im2col + hipBLAS for the wide ones, LeakyReLU, residual sums and tanh
+fused into the kernels. Its output matches the CPU vocoder to the tolerances above. The
+remaining time is the text decoder and T2U (the latter still uses the generic path).
+
+**Load and memory** (Gufo log, F16 GGUF). Model load 172 ms (2.7 s before), RSS 585 MiB
+right after loading and ~3.5 GB after serving requests (memory-mapped weights are
+counted as they are touched and can be evicted), against 13.5 GB RSS before the weights
+stopped being expanded to float32 on the host. Device memory was not measured
+separately: the figure the log reports includes other processes.
+
+**How the GPU path works.** The speech encoder, the text decoder and the vocoder are
+resident on the device. Weights are the F16 tensors of the GGUF uploaded once as they
+are (hipBLAS runs in fp32 for the text layers after converting a layer at a time, and
+in fp16 with fp32 accumulation for the speech encoder). The decoder keeps its KV cache
+and runs a whole step on one queue, returning only the token id (or the logits for beam
+search). Still on the CPU: fbank, the tokenizer, T2U, embeddings and beam bookkeeping.
+
+### Not covered / caveats
+
+* Only the F16 GGUF was checked end to end; Q8_0 was checked on the speech encoder only,
+  and Q8_0/F32 GGUFs do not get the lazy-weight memory savings.
+* Beam search was verified on 11 cases (4 of which differ from greedy output in HF) with
+  transformers 5.27.1; other versions changed this algorithm before, so a transformers
+  upgrade may require regenerating the data.
+* Chunking has no reference implementation; its only test is the qualitative one above.
+* Single clip per speech case; no WER/BLEU evaluation, only exact agreement with the
+  reference implementation on the listed cases.
+* Benchmarks are single runs on one machine. No end-to-end CPU-only HTTP ASR run was
+  timed; for a 5 s clip it can be estimated as encoder (~0.5 s) plus 25 × 74 ms
+  decoder (~2.4 s in total). CPU-only numbers for the new features (beams, chunking) were
+  checked for correctness (0 failures) but not timed.
+* T2U character counts use an approximation of Python's `isalpha`/`isnumeric` for rare
+  non-Latin single-character pieces.
+
+## Build and install
+
+The Gufo image already ships the compiler, CMake and the SDK; nothing needs to be
+installed on the host. Tested with Gufo 0.44.0 (extension API 0.3.122).
+
+    EXT=$HOME/.local/share/gufo/extensions        # or your engine's extensions directory
     mkdir -p "$EXT"
     podman run --rm --userns=keep-id:uid=1000,gid=1000 \
       -e GUFO_EXTENSIONS_DIR=/ext-out \
@@ -125,20 +292,26 @@ el equipo. Probado con Gufo 0.44.0 (API de extensiones 0.3.122).
       ghcr.io/gufo-org/toolboxes/gufo-runtime:latest \
       gufo extension install /src/seamless_m4t_v2 --yes
 
-Hay que reconstruirla tras actualizar Gufo.
+Rebuild it after updating Gufo. When the Gufo SDK provides HIP, `src/gpu.hip` is
+compiled in; otherwise `src/gpu_stub.cpp` is used and everything runs on the CPU.
 
-## Probar
+## Try it
 
     gufo extension list                         # seamless_m4t_v2 [installed, ready]
     gufo diagnose | grep seamless               # provider seamless-m4t-v2: available
-    gufo serve asr --model /ruta/a/la/carpeta   # carpeta con el .gguf
+    gufo serve asr --model /path/to/dir         # directory containing the .gguf
     curl -F file=@audio.wav -F language=es -F model=seamless-m4t-v2 \
       http://127.0.0.1:8080/v1/audio/transcriptions
-    gufo serve tts --model /ruta/a/la/carpeta   # texto a voz (puerto aparte)
+    gufo serve tts --model /path/to/dir         # text to speech (separate port)
 
-## Siguiente
+## Next
 
-1. Mantener el encoder de voz residente en la GPU (hoy solo GEMM y atención van allí) y
-   usar fp16 en hipBLASLt para las matrices grandes.
-2. Búsqueda con haz (`num_beams`) y troceado de audios largos.
-3. Liberar los pesos fp32 del host una vez subidos a la GPU (RSS ~13,5 GB).
+1. Batch the beams of beam search into one GEMV/GEMM pass over the decoder weights
+   (today 5 beams cost ~5× greedy per token).
+2. Move T2U and the speech-encoder convolution/fbank stages to the GPU; use fp16 in the
+   attention kernel (it dominates long inputs).
+3. Lazy fp16 upload for Q8_0 GGUFs (dequantize to fp16 on upload) so they also skip the
+   host fp32 expansion.
+4. Evaluate chunking with a real long recording (WER) and tune the default chunk length;
+   chunk speech to speech too.
+5. Per-request beam count through Gufo once its API allows extension-specific options.

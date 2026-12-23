@@ -36,6 +36,6 @@ if [ $GPU = 1 ]; then "$HERE/tools/build_cli_gpu.sh" "$WORK/bin/seamless_cli"; e
 
 echo "3/3 comparar"
 DEV=""; [ $GPU = 1 ] && DEV="--device /dev/kfd --device /dev/dri --group-add keep-groups --ulimit memlock=-1"
-CLI="podman run --rm -i --userns=keep-id:uid=1000,gid=1000 $DEV -v $WORK/bin:/cli:ro,z \
+CLI="podman run --rm -i -e SEAMLESS_M4T_NUM_BEAMS --userns=keep-id:uid=1000,gid=1000 $DEV -v $WORK/bin:/cli:ro,z \
  -v $(dirname "$GGUF"):/models:ro,z -v $AUDIO:/audio:ro,z -v $WORK/out:/out:z $GUFO_IMAGE /cli/seamless_cli"
 python3 -I "$HERE/tools/check_pipeline.py" "$REF" "$CLI" "/models/$(basename "$GGUF")" /audio /out "$WORK/out"

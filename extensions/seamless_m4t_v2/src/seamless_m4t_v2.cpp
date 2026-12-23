@@ -215,7 +215,7 @@ public:
   }
 
   std::string ModelId() const override { return "seamless-m4t-v2"; }
-  std::uint64_t MaximumAudioSeconds() const override { return 300; }
+  std::uint64_t MaximumAudioSeconds() const override { return 3600; }
   std::uint32_t InputSampleRate() const override { return 16000; }
   std::string BackendName() const override { return "cpu"; }
 

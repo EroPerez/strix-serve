@@ -1,8 +1,10 @@
 #pragma GCC optimize("O3")
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
+#include "gpu.hpp"
 #include "kernels.hpp"
 #include "t2u.hpp"
 #include "transformer.hpp"
@@ -156,6 +158,33 @@ bool Vocoder::Synthesize(const std::vector<int>& units, int pad, int lang_index,
                     c.spkr_dim * sizeof(float));
       }
   }
+  std::vector<float> out;
+  int wl = 0;
+  bool done = false;
+  if (!(std::getenv("SEAMLESS_M4T_GPU_VOCODER") && std::getenv("SEAMLESS_M4T_GPU_VOCODER")[0] == '0') &&
+      gpu::Enabled()) {
+    gpu::VocoderRef ref;
+    auto conv = [](const Linear& l, int cin, int K) {
+      return gpu::ConvRef{l.Host(), l.b.data(), l.out, cin, K};
+    };
+    ref.pre = conv(m.conv_pre, in_dim, 7);
+    ref.post = conv(m.conv_post, m.up[4].cout, 7);
+    for (int s = 0; s < 5; ++s)
+      ref.up[s] = {m.up[s].w.Host(), m.up[s].bias.data(), m.up[s].cin, m.up[s].cout, m.up[s].K,
+                   m.up[s].stride};
+    for (int i = 0; i < 15; ++i) {
+      ref.res[i].channels = m.res[i].channels;
+      ref.res[i].K = m.res[i].K;
+      for (int d = 0; d < 3; ++d) {
+        ref.res[i].c1[d] = conv(m.res[i].c1[d], m.res[i].channels, m.res[i].K);
+        ref.res[i].c2[d] = conv(m.res[i].c2[d], m.res[i].channels, m.res[i].K);
+      }
+    }
+    ref.leaky = c.leaky;
+    done = gpu::RunVocoder(ref, x0.data(), T, wav);
+    if (done) wl = static_cast<int>(wav->size());
+  }
+  if (!done) {
   std::vector<float> x;
   int len = Conv1d(x0.data(), T, in_dim, m.conv_pre, 7, 1, 3, 1, &x);
   std::vector<float> up, acc, y, t1, t2;
@@ -186,10 +215,10 @@ bool Vocoder::Synthesize(const std::vector<int>& units, int pad, int lang_index,
     len = olen;
   }
   LeakyRelu(x.data(), static_cast<std::int64_t>(len) * m.up[4].cout, 0.01f);
-  std::vector<float> out;
-  const int wl = Conv1d(x.data(), len, m.up[4].cout, m.conv_post, 7, 1, 3, 1, &out);
+  wl = Conv1d(x.data(), len, m.up[4].cout, m.conv_post, 7, 1, 3, 1, &out);
   wav->assign(static_cast<std::size_t>(wl), 0.0f);
   for (int i = 0; i < wl; ++i) (*wav)[i] = std::tanh(out[i]);
+  }
 
   // Largo que conserva transformers: suma de duraciones hasta el indice
   // (#unidades distintas de relleno), con tope en N-1.

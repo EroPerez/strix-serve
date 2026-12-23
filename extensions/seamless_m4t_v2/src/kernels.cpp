@@ -1,6 +1,7 @@
 #pragma GCC optimize("O3")
 #include "kernels.hpp"
 
+#include "gguf_lite.hpp"
 #include "gpu.hpp"
 
 #include <chrono>
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 namespace seamless {
 
@@ -125,18 +127,49 @@ GemvRows(const float* __restrict x, int in, const float* __restrict w, int j0,
 
 }  // namespace
 
+bool UseLazyWeights() {
+  static const bool v = [] {
+    if (const char* e = std::getenv("SEAMLESS_M4T_LAZY_WEIGHTS"); e != nullptr && e[0] == '0')
+      return false;
+    return gpu::Enabled();
+  }();
+  return v;
+}
+
+const float* Linear::Host() const {
+  if (w.empty() && h16 != nullptr) {
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lock(mu);
+    if (w.empty()) {
+      std::vector<float> tmp(static_cast<std::size_t>(out) * in);
+      ParallelFor(static_cast<std::int64_t>(tmp.size()), [&](std::int64_t b, std::int64_t e) {
+        for (std::int64_t i = b; i < e; ++i) tmp[i] = HalfToFloat(h16[i]);
+      });
+      w = std::move(tmp);
+    }
+  }
+  return w.data();
+}
+
+const float* Linear::Row(int r, float* tmp) const {
+  if (!w.empty() || h16 == nullptr) return w.data() + static_cast<std::size_t>(r) * in;
+  const std::uint16_t* src = h16 + static_cast<std::size_t>(r) * in;
+  for (int i = 0; i < in; ++i) tmp[i] = HalfToFloat(src[i]);
+  return tmp;
+}
+
 void Forward(const float* x, int rows, const Linear& l, float* y) {
   Timed timed(&GlobalProfile().gemm);
   const float* bias = l.b.empty() ? nullptr : l.b.data();
   // GPU para trabajos grandes; los pequenos se quedan en la CPU.
   if (l.out >= 16 && static_cast<long long>(rows) * l.out * l.in >= (1ll << 20) &&
-      gpu::Enabled() && gpu::Linear(x, rows, l.w.data(), bias, l.out, l.in, y))
+      gpu::Enabled() && gpu::Linear(x, rows, gpu::Weight{l.h16 != nullptr ? nullptr : l.w.data(), l.h16}, bias, l.out, l.in, y))
     return;
   if (rows == 1) {  // decodificacion: producto matriz-vector sin relleno
     ParallelFor(l.out / 4 + 1, [&](std::int64_t b, std::int64_t e) {
       const int j0 = static_cast<int>(b) * 4;
       const int j1 = std::min(l.out, static_cast<int>(e) * 4);
-      if (j0 < j1) GemvRows(x, l.in, l.w.data(), j0, j1, bias, y);
+      if (j0 < j1) GemvRows(x, l.in, l.Host(), j0, j1, bias, y);
     });
     return;
   }
@@ -148,7 +181,7 @@ void Forward(const float* x, int rows, const Linear& l, float* y) {
     ParallelFor(blocks, [&](std::int64_t b, std::int64_t e) {
       for (int t0 = 0; t0 < rp; t0 += chunk) {
         GemmBlocks(x + static_cast<std::size_t>(t0) * l.in,
-                   std::min(chunk, rp - t0), l.in, l.w.data(),
+                   std::min(chunk, rp - t0), l.in, l.Host(),
                    static_cast<int>(b), static_cast<int>(e), bias,
                    y + static_cast<std::size_t>(t0) * l.out, l.out);
       }
@@ -158,7 +191,7 @@ void Forward(const float* x, int rows, const Linear& l, float* y) {
     const int groups = rp / 4;
     ParallelFor(groups, [&](std::int64_t b, std::int64_t e) {
       GemmBlocks(x + static_cast<std::size_t>(b) * 4 * l.in,
-                 static_cast<int>(e - b) * 4, l.in, l.w.data(), 0, blocks, bias,
+                 static_cast<int>(e - b) * 4, l.in, l.Host(), 0, blocks, bias,
                  y + static_cast<std::size_t>(b) * 4 * l.out, l.out);
     });
   }
@@ -166,7 +199,7 @@ void Forward(const float* x, int rows, const Linear& l, float* y) {
   const int done = blocks * 4;
   if (done < l.out) {
     for (int t = 0; t < rows; ++t)
-      GemvRows(x + static_cast<std::size_t>(t) * l.in, l.in, l.w.data(), done,
+      GemvRows(x + static_cast<std::size_t>(t) * l.in, l.in, l.Host(), done,
                l.out, bias, y + static_cast<std::size_t>(t) * l.out);
   }
 }

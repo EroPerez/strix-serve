@@ -41,10 +41,24 @@ struct LayerNorm {
 };
 
 struct Linear {
-  std::vector<float> w;  // [out, in]
+  // [out, in]. Si el peso viene de un tensor F16 del GGUF y hay GPU, queda vacio
+  // y solo se guarda `h16` (puntero al mmap): la GPU lo sube tal cual en fp16 y
+  // la version float32 del host se crea solo si hace falta (ver Host()).
+  mutable std::vector<float> w;
   std::vector<float> b;  // [out] o vacio
   int out = 0, in = 0;
+  const std::uint16_t* h16 = nullptr;
+
+  // Pesos float32 del host (los crea a partir de h16 la primera vez).
+  const float* Host() const;
+  // Fila r como float32: puntero al host o, si el peso es perezoso, `tmp`
+  // rellenado con la conversion (tmp: `in` valores).
+  const float* Row(int r, float* tmp) const;
 };
+
+// Con GPU, los pesos F16 del GGUF no se expanden a float32 en el host (ver
+// Linear::h16). SEAMLESS_M4T_LAZY_WEIGHTS=0 lo desactiva.
+bool UseLazyWeights();
 
 inline int Pad4(int rows) { return (rows + 3) & ~3; }
 

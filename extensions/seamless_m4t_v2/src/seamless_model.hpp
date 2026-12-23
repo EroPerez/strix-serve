@@ -64,6 +64,15 @@ public:
   const Tokenizer& tokenizer() const { return *tokenizer_; }
   const GgufFile& gguf() const { return *gguf_; }
   int default_max_new_tokens() const { return max_new_tokens_; }
+  // Haces de la busqueda de texto (1 = voraz). Por defecto SEAMLESS_M4T_NUM_BEAMS.
+  // No es seguro cambiarlo mientras otra peticion esta en curso.
+  int num_beams() const { return num_beams_; }
+  // Duracion maxima de un trozo de voz a texto (s; 0 = sin troceado). Por
+  // defecto 10 o SEAMLESS_M4T_CHUNK_SECONDS. Los audios mas largos se parten en
+  // silencios y se unen los textos.
+  void set_chunk_seconds(double s) { chunk_samples_ = s > 0 ? static_cast<std::size_t>(s * 16000) : 0; }
+  double chunk_seconds() const { return chunk_samples_ / 16000.0; }
+  void set_num_beams(int n) { num_beams_ = n < 1 ? 1 : (n > 16 ? 16 : n); }
   std::size_t parameter_count() const;
 
 private:
@@ -81,6 +90,8 @@ private:
                   const std::string& tgt, int speaker, SpeechResult* out,
                   std::string* error) const;
   int max_new_tokens_ = 256;
+  int num_beams_ = 1;
+  std::size_t chunk_samples_ = 10 * 16000;  // 0 = sin troceado
   int t2u_eos_ = 2, t2u_pad_ = 1, unit_offset_ = 4;
 };
 

@@ -7,6 +7,7 @@ Genera en SALIDA/ un cases.json con:
   stress       : 600 cadenas al azar con sus ids de sentencepiece
   t2tt         : traduccion texto a texto (ids y texto)
   s2tt         : voz a texto (ASR si el idioma de salida es el hablado)
+  t2tt_beam / s2tt_beam : lo mismo con busqueda con haz (num_beams = 5)
   t2st / s2st  : texto/voz a voz: ids de texto, unidades y forma de onda
 y las formas de onda como float32 crudo (SALIDA/<caso>.wav.f32).
 Todo en modo determinista (greedy, sin muestreo), igual que `generate` por defecto.
@@ -38,6 +39,8 @@ TOK_TEXTS = [
     "   ",
     "a",
 ]
+
+BEAMS = 5
 
 T2TT = [
     ("eng", "spa", "Hello, how are you today? I hope everything is going well."),
@@ -79,7 +82,8 @@ def main():
     print("cargando el modelo completo (F32)...", flush=True)
     model = SeamlessM4Tv2Model.from_pretrained(model_dir, torch_dtype=torch.float32).eval()
 
-    cases = {"tokenization": [], "stress": [], "t2tt": [], "s2tt": [], "t2st": [], "s2st": []}
+    cases = {"tokenization": [], "stress": [], "t2tt": [], "s2tt": [], "t2tt_beam": [], "s2tt_beam": [],
+             "t2st": [], "s2st": []}
 
     # Cadenas al azar (piezas, espacios raros, compatibilidad Unicode...) para
     # contrastar el tokenizador de C++ con sentencepiece.
@@ -124,6 +128,24 @@ def main():
         ids = seq[0][0].tolist() if isinstance(seq, tuple) else seq.sequences[0].tolist()
         cases["s2tt"].append({"audio": name, "tgt": tgt, "ids": ids, "out": decode(ids)})
         print("s2tt", name, tgt, "->", cases["s2tt"][-1]["out"], flush=True)
+
+    # Busqueda con haz (num_beams = BEAMS): los mismos casos de texto y de voz.
+    for src, tgt, text in T2TT:
+        tok.src_lang = src
+        inputs = tok(text, return_tensors="pt")
+        seq = model.generate(**inputs, tgt_lang=tgt, generate_speech=False, num_beams=BEAMS)
+        ids = seq[0][0].tolist() if isinstance(seq, tuple) else seq.sequences[0].tolist()
+        cases["t2tt_beam"].append({"src": src, "tgt": tgt, "text": text, "ids": ids,
+                                   "out": decode(ids), "beams": BEAMS})
+        print("t2tt beam", src, tgt, "->", cases["t2tt_beam"][-1]["out"], flush=True)
+    for name, tgt in S2TT:
+        audio = read_wav16k(os.path.join(audio_dir, name))
+        inputs = proc(audio=audio, sampling_rate=16000, return_tensors="pt")
+        seq = model.generate(**inputs, tgt_lang=tgt, generate_speech=False, num_beams=BEAMS)
+        ids = seq[0][0].tolist() if isinstance(seq, tuple) else seq.sequences[0].tolist()
+        cases["s2tt_beam"].append({"audio": name, "tgt": tgt, "ids": ids,
+                                   "out": decode(ids), "beams": BEAMS})
+        print("s2tt beam", name, tgt, "->", cases["s2tt_beam"][-1]["out"], flush=True)
 
     def speech_case(kind, label, tgt, inputs, extra):
         res = model.generate(**inputs, tgt_lang=tgt, return_intermediate_token_ids=True)

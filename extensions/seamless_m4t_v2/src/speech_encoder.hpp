@@ -21,6 +21,11 @@ namespace seamless {
 struct Tensor {
   std::vector<float> data;
   std::vector<std::int64_t> shape;
+  // Opcional: si el llamante pone allow_raw y el tensor es F16, la fuente puede
+  // dejar `data` vacio y devolver el puntero fp16 crudo (mmap) en `h16`.
+  bool allow_raw = false;
+  const std::uint16_t* h16 = nullptr;
+  std::size_t raw_elements = 0;
 };
 
 // Entrega el tensor `name` convertido a float32; false con `error` si falta.

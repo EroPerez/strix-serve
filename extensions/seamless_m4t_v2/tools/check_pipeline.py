@@ -23,8 +23,9 @@ import numpy as np
 WAV_TOL = 1e-3
 
 
-def run(cli, args, stdin=b""):
-    r = subprocess.run(shlex.split(cli) + args, input=stdin, capture_output=True)
+def run(cli, args, stdin=b"", env=None):
+    r = subprocess.run(shlex.split(cli) + args, input=stdin, capture_output=True,
+                       env=dict(os.environ, **(env or {})))
     return r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
 
 
@@ -61,6 +62,23 @@ def main():
             ids, _, txt = l.partition("\t")
             ok = [int(x) for x in ids.split()] == c["ids"]
             report("t2tt %s->%s" % (c["src"], c["tgt"]), ok, txt)
+
+    if want("beam") and cases.get("t2tt_beam"):
+        env = {"SEAMLESS_M4T_NUM_BEAMS": "5"}
+        cs = cases["t2tt_beam"]
+        inp = "".join("%s\t%s\t%s\n" % (c["src"], c["tgt"], c["text"]) for c in cs)
+        out, _ = run(cli, ["t2tt", model], inp.encode(), env)
+        for c, l in zip(cs, out.strip().split("\n")):
+            ids, _, txt = l.partition("\t")
+            report("t2tt beam=5 %s->%s" % (c["src"], c["tgt"]),
+                   [int(x) for x in ids.split()] == c["ids"], txt)
+        for tgt in sorted({c["tgt"] for c in cases["s2tt_beam"]}):
+            sel = [c for c in cases["s2tt_beam"] if c["tgt"] == tgt]
+            out, _ = run(cli, ["s2tt", model, tgt] + [audio + "/" + c["audio"] for c in sel], b"", env)
+            for c, l in zip(sel, out.strip().split("\n")):
+                ids, _, txt = l.partition("\t")
+                ok = not ids.startswith("ERR") and [int(x) for x in ids.split()] == c["ids"]
+                report("s2tt beam=5 %s->%s" % (c["audio"], tgt), ok, txt)
 
     if want("s2tt"):
         for tgt in sorted({c["tgt"] for c in cases["s2tt"]}):

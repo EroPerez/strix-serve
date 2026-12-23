@@ -34,7 +34,15 @@ void WeightLoader::Lin(const std::string& p, int out, int in, bool bias,
                        Linear* l) {
   l->out = out;
   l->in = in;
-  Fetch(p + ".weight", static_cast<std::size_t>(out) * in, &l->w);
+  const std::size_t n = static_cast<std::size_t>(out) * in;
+  const GgufTensor* t = ok_ ? g_.FindTensor(p + ".weight") : nullptr;
+  if (t != nullptr && t->type == static_cast<std::uint32_t>(GgufType::kF16) &&
+      t->elements == n && UseLazyWeights()) {
+    l->h16 = reinterpret_cast<const std::uint16_t*>(t->data);
+    params_ += n;
+  } else {
+    Fetch(p + ".weight", n, &l->w);
+  }
   if (bias) Fetch(p + ".bias", out, &l->b);
 }
 

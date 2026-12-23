@@ -4,11 +4,18 @@
 namespace seamless::gpu {
 bool Enabled() { return false; }
 std::string DeviceName() { return ""; }
-bool Linear(const float*, int, const float*, const float*, int, int, float*) { return false; }
+bool Linear(const float*, int, const Weight&, const float*, int, int, float*) { return false; }
 bool Attention(const float*, int, const float*, const float*, int, int, int, bool,
                int, const float*, int, int, float*) {
   return false;
 }
+std::vector<std::unique_ptr<DecodeSession>> CreateBeamSessions(
+    const DecoderRef&, int, int, const std::vector<const float*>&,
+    const std::vector<const float*>&, int) {
+  return {};
+}
+bool RunVocoder(const VocoderRef&, const float*, int, std::vector<float>*) { return false; }
+bool RunSpeechEncoder(const SpeechEncRef&, const float*, int, std::vector<float>*, int*) { return false; }
 void ReleaseAll() {}
 Stats GetStats() { return {}; }
 std::unique_ptr<DecodeSession> CreateDecodeSession(

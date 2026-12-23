@@ -1,6 +1,7 @@
 #pragma GCC optimize("O3")
 #include "speech_encoder.hpp"
 
+#include "gpu.hpp"
 #include "kernels.hpp"
 
 #include <algorithm>
@@ -251,7 +252,20 @@ struct Loader {
   void Lin(const std::string& p, int out, int in, bool bias, Linear* l) {
     l->out = out;
     l->in = in;
-    Fetch(p + ".weight", static_cast<std::size_t>(out) * in, &l->w);
+    const std::size_t n = static_cast<std::size_t>(out) * in;
+    Tensor t;
+    t.allow_raw = UseLazyWeights();
+    if (!ok) return;
+    if (!source(p + ".weight", &t, error)) { ok = false; return; }
+    if (t.h16 != nullptr) {
+      if (t.raw_elements != n) { ok = false; if (error) *error = p + ".weight: unexpected size"; return; }
+      l->h16 = t.h16;
+      params += n;
+    } else {
+      if (t.data.size() != n) { ok = false; if (error) *error = p + ".weight: unexpected size"; return; }
+      params += n;
+      l->w = std::move(t.data);
+    }
     if (bias) Fetch(p + ".bias", out, &l->b);
   }
   void FfnW(const std::string& p, int hidden, int inner, Ffn* f) {
@@ -361,6 +375,48 @@ bool SpeechEncoder::Encode(const float* features, int T,
     return false;
   }
   if (dump) dump("fbank", features, T, c.feature_dim);
+
+  // Encoder completo en la GPU (sin volcados intermedios).
+  const char* gpu_enc = std::getenv("SEAMLESS_M4T_GPU_ENCODER");
+  const bool force_gpu = gpu_enc != nullptr && gpu_enc[0] == 'f';  // "force": volcar solo "final"
+  if ((!dump || force_gpu) && hd == 64 && gpu::Enabled() &&
+      !(std::getenv("SEAMLESS_M4T_GPU_ENCODER") && std::getenv("SEAMLESS_M4T_GPU_ENCODER")[0] == '0')) {
+    auto el = [](const Linear& l) {
+      return gpu::EncLin{gpu::Weight{l.h16 != nullptr ? nullptr : l.w.data(), l.h16},
+                         l.b.empty() ? nullptr : l.b.data(), l.out, l.in};
+    };
+    auto ef = [&](const Ffn& f) { return gpu::EncFfn{el(f.up), el(f.down)}; };
+    auto ea = [&](const AttnWeights& a) {
+      return gpu::EncAttn{el(a.q), el(a.k), el(a.v), el(a.o),
+                          a.dist.empty() ? nullptr : a.dist.data()};
+    };
+    gpu::SpeechEncRef ref;
+    ref.hidden = H; ref.heads = c.heads; ref.ffn = c.ffn; ref.conv_kernel = c.conv_kernel;
+    ref.left = c.left_positions; ref.right = c.right_positions;
+    ref.adapter_kernel = c.adapter_kernel; ref.adapter_stride = c.adapter_stride;
+    ref.feature_dim = c.feature_dim;
+    ref.proj_g = impl_->proj_ln.gamma.data(); ref.proj_b = impl_->proj_ln.beta.data();
+    ref.proj = el(impl_->proj);
+    for (const ConformerLayer& L : impl_->layers)
+      ref.layers.push_back({L.ffn1_ln.gamma.data(), L.ffn1_ln.beta.data(), ef(L.ffn1),
+                            L.attn_ln.gamma.data(), L.attn_ln.beta.data(), ea(L.attn),
+                            L.conv_ln.gamma.data(), L.conv_ln.beta.data(), el(L.pw1), L.dw.data(),
+                            L.dw_ln.gamma.data(), L.dw_ln.beta.data(), el(L.pw2),
+                            L.ffn2_ln.gamma.data(), L.ffn2_ln.beta.data(), ef(L.ffn2),
+                            L.final_ln.gamma.data(), L.final_ln.beta.data()});
+    ref.enc_g = impl_->enc_ln.gamma.data(); ref.enc_b = impl_->enc_ln.beta.data();
+    ref.inter = ef(impl_->inter_ffn);
+    for (const AdapterLayer& A : impl_->adapter)
+      ref.adapter.push_back({A.residual_ln.gamma.data(), A.residual_ln.beta.data(),
+                             el(A.residual_conv), A.attn_ln.gamma.data(), A.attn_ln.beta.data(),
+                             el(A.attn_conv), ea(A.attn), A.ffn_ln.gamma.data(),
+                             A.ffn_ln.beta.data(), ef(A.ffn)});
+    ref.inner_g = impl_->inner_ln.gamma.data(); ref.inner_b = impl_->inner_ln.beta.data();
+    if (gpu::RunSpeechEncoder(ref, features, T, out, out_frames)) {
+      if (dump) dump("final", out->data(), *out_frames, H);
+      return true;
+    }
+  }
 
   // Proyeccion de entrada: LayerNorm(160) -> Linear(160 -> 1024).
   Buf feat(T, c.feature_dim), normed(T, c.feature_dim);

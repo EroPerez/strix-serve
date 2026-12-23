@@ -81,6 +81,9 @@ std::unique_ptr<SeamlessModel> SeamlessModel::Open(const std::string& path,
   m->tokenizer_ = Tokenizer::FromGguf(g, error);
   if (!m->tokenizer_) return nullptr;
   m->max_new_tokens_ = Meta(g, "generation.max_new_tokens", 256);
+  if (const char* cs = std::getenv("SEAMLESS_M4T_CHUNK_SECONDS")) m->set_chunk_seconds(std::atof(cs));
+  if (const char* nb = std::getenv("SEAMLESS_M4T_NUM_BEAMS"))
+    m->num_beams_ = std::max(1, std::min(16, std::atoi(nb)));
 
   EncoderConfig ec;
   ec.hidden = Meta(g, "hidden_size", ec.hidden);
@@ -106,6 +109,11 @@ std::unique_ptr<SeamlessModel> SeamlessModel::Open(const std::string& path,
     out->shape.clear();
     for (auto it = t->dims.rbegin(); it != t->dims.rend(); ++it)
       out->shape.push_back(static_cast<std::int64_t>(*it));
+    if (out->allow_raw && t->type == static_cast<std::uint32_t>(GgufType::kF16)) {
+      out->h16 = reinterpret_cast<const std::uint16_t*>(t->data);
+      out->raw_elements = static_cast<std::size_t>(t->elements);
+      return true;
+    }
     return gp->ToFloat(*t, &out->data, err);
   };
   m->speech_ = SpeechEncoder::Load(source, ec, error);
@@ -197,7 +205,7 @@ bool SeamlessModel::TranslateText(const std::string& text, const std::string& sr
   const double t1 = NowMs();
   if (!text_->Generate(enc.data(), static_cast<int>(in.size()),
                        {Tokenizer::kEos, tl}, max_new > 0 ? max_new : max_new_tokens_,
-                       &out->ids, error))
+                       &out->ids, error, num_beams_))
     return false;
   out->encode_ms = t1 - t0;
   out->decode_ms = NowMs() - t1;
@@ -215,6 +223,42 @@ bool SeamlessModel::TranslateSpeech(const float* pcm, std::size_t samples,
     if (error != nullptr) *error = "unsupported language: " + tgt;
     return false;
   }
+  // Audios largos: se parten en trozos de ~chunk_samples_ cortando en el punto
+  // mas silencioso de los ultimos 5 s, y se unen los textos. (transformers no
+  // trocea: esto es propio, util porque la atencion del encoder es cuadratica.)
+  if (chunk_samples_ > 0 && samples > chunk_samples_ + chunk_samples_ / 4) {
+    const std::size_t kWin = 160, kBack = 5 * 16000, kMin = 16000;  // 10 ms, 5 s, 1 s
+    std::size_t begin = 0;
+    TextResult total;
+    std::string joined;
+    while (begin < samples) {
+      std::size_t end = std::min(samples, begin + chunk_samples_);
+      if (samples - end < kMin) end = samples;  // no dejar un resto minimo
+      if (end < samples) {
+        const std::size_t lo = std::max(begin + kMin, end > kBack ? end - kBack : 0);
+        std::size_t best = end;
+        double best_e = 1e300;
+        for (std::size_t p = lo; p + 10 * kWin <= end; p += kWin) {
+          double e = 0;
+          for (std::size_t i = 0; i < 10 * kWin; ++i) e += static_cast<double>(pcm[p + i]) * pcm[p + i];
+          if (e < best_e) { best_e = e; best = p + 5 * kWin; }
+        }
+        end = best;
+      }
+      TextResult one;
+      if (!TranslateSpeech(pcm + begin, end - begin, tgt, max_new, &one, error)) return false;
+      if (!one.text.empty()) joined += (joined.empty() ? "" : " ") + one.text;
+      total.ids.insert(total.ids.end(), one.ids.begin(), one.ids.end());
+      total.features_ms += one.features_ms;
+      total.encode_ms += one.encode_ms;
+      total.decode_ms += one.decode_ms;
+      total.input_frames += one.input_frames;
+      begin = end;
+    }
+    total.text = joined;
+    *out = std::move(total);
+    return true;
+  }
   const double t0 = NowMs();
   std::vector<float> feats;
   int frames = 0;
@@ -225,7 +269,7 @@ bool SeamlessModel::TranslateSpeech(const float* pcm, std::size_t samples,
   if (!speech_->Encode(feats.data(), frames, &states, &n, dump, error)) return false;
   const double t2 = NowMs();
   if (!text_->Generate(states.data(), n, {Tokenizer::kEos, tl},
-                       max_new > 0 ? max_new : max_new_tokens_, &out->ids, error))
+                       max_new > 0 ? max_new : max_new_tokens_, &out->ids, error, num_beams_))
     return false;
   out->features_ms = t1 - t0;
   out->encode_ms = t2 - t1;
@@ -287,7 +331,7 @@ bool SeamlessModel::TextToSpeech(const std::string& text, const std::string& src
   const double t1 = NowMs();
   if (!text_->Generate(enc.data(), static_cast<int>(in.size()),
                        {Tokenizer::kEos, tl}, max_new > 0 ? max_new : max_new_tokens_,
-                       &out->text.ids, error))
+                       &out->text.ids, error, num_beams_))
     return false;
   out->text.encode_ms = t1 - t0;
   out->text.decode_ms = NowMs() - t1;
@@ -316,7 +360,7 @@ bool SeamlessModel::SpeechToSpeech(const float* pcm, std::size_t samples,
   if (!speech_->Encode(feats.data(), frames, &states, &n, nullptr, error)) return false;
   const double t2 = NowMs();
   if (!text_->Generate(states.data(), n, {Tokenizer::kEos, tl},
-                       max_new > 0 ? max_new : max_new_tokens_, &out->text.ids, error))
+                       max_new > 0 ? max_new : max_new_tokens_, &out->text.ids, error, num_beams_))
     return false;
   out->text.features_ms = t1 - t0;
   out->text.encode_ms = t2 - t1;

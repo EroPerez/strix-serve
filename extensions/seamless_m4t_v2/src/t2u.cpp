@@ -146,14 +146,8 @@ std::unique_ptr<UnitModel> UnitModel::Load(const GgufFile& g,
   for (int i = 0; i < cfg.enc_layers && ld.ok(); ++i)
     LoadEncLayer(ld, e + "layers." + std::to_string(i), H, cfg.ffn, &m->enc[i]);
   ld.Ln(e + "layer_norm", H, &m->enc_ln);
-  m->embed_char.out = cfg.char_vocab;
-  m->embed_char.in = H;
-  ld.Fetch(d + "embed_char.weight", static_cast<std::size_t>(cfg.char_vocab) * H,
-           &m->embed_char.w);
-  m->embed_tokens.out = cfg.vocab;
-  m->embed_tokens.in = H;
-  ld.Fetch(d + "embed_tokens.weight", static_cast<std::size_t>(cfg.vocab) * H,
-           &m->embed_tokens.w);
+  ld.Lin(d + "embed_char", cfg.char_vocab, H, false, &m->embed_char);
+  ld.Lin(d + "embed_tokens", cfg.vocab, H, false, &m->embed_tokens);
   std::vector<float> a;
   if (ld.Fetch(d + "pos_emb_alpha_char", 1, &a)) m->alpha_char = a[0];
   if (ld.Fetch(d + "pos_emb_alpha", 1, &a)) m->alpha = a[0];
@@ -242,10 +236,11 @@ bool UnitModel::Generate(const std::vector<int>& seq, const float* dec_hidden,
                     enc.get() + static_cast<std::size_t>(i) * H, H * sizeof(float));
   }
   const float scale = std::sqrt(static_cast<float>(H));
+  std::vector<float> rowtmp(static_cast<std::size_t>(H));
   std::vector<float> pos(static_cast<std::size_t>(C) * H, 0.0f);
   AddSinusoidal(pos.data(), C, H, m.cfg.pad + 1);
   for (int r = 0; r < C; ++r) {
-    const float* e = m.embed_char.w.data() + static_cast<std::size_t>(char_ids[r]) * H;
+    const float* e = m.embed_char.Row(char_ids[r], rowtmp.data());
     float* x = ch.get() + static_cast<std::size_t>(r) * H;
     const float* p = pos.data() + static_cast<std::size_t>(r) * H;
     for (int c = 0; c < H; ++c) x[c] = e[c] * scale + m.alpha_char * p[c] + x[c];

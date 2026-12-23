@@ -355,9 +355,9 @@ En LiteLLM y en el chat cada modelo de Gufo se llama `gufo/<id>`, por ejemplo
 `gufo/qwen27-q4`; `up` los registra y lo confirma. El chat se conecta solo a
 LiteLLM. El acceso directo al modelo principal (puerto 8080) también acepta
 `local`, que es lo que usa OpenCode. `use` y `add <id>` son para **modelos de
-texto**; los de voz se añaden con `add asr|tts` (ver
-[Voz a la vez que el LLM](#voz-a-la-vez-que-el-llm-asr-y-tts)). Imagen, embeddings
-y reranking aparecen en la lista pero no funcionan con `use` ni con `add`.
+texto**; los demás (voz, imagen, embeddings…) llevan su modalidad:
+`add <modalidad> <id>` o `up --<modalidad> <id>` (ver
+[Otras modalidades de Gufo](#otras-modalidades-de-gufo)).
 
 Orientación para 96 GB de memoria de GPU:
 
@@ -435,6 +435,36 @@ Sampling recomendado por el autor del modelo: con thinking (`reasoning_effort`
     strix-serve add <id> [contexto]   # otra instancia de Gufo con ese modelo
     strix-serve remove <id>           # detenerla
     strix-serve ps                    # modelos elegidos, estado, contexto y puerto
+
+### Otras modalidades de Gufo
+
+    strix-serve add <modalidad> <id>      # a la vez que el LLM
+    strix-serve up --<modalidad> <id>     # como modelo principal, sin LLM
+    strix-serve remove <modalidad> <id>   # detener solo esa
+
+| Modalidad | Modelos de `strix-serve install` | Ruta | Contexto |
+|---|---|---|---|
+| `asr` | `qwen3-asr` | `/v1/audio/transcriptions` | sí |
+| `tts` | `qwen3-tts` | `/v1/audio/speech` | sí |
+| `embedding` | `embeddinggemma-2` | `/v1/embeddings` | no |
+| `rerank` | `qwen3-reranker-0.6b` | `/v1/rerank` | no |
+| `image` | `qwen-image-2.1`, `qwen-image-2.1-turbo` | `/v1/images/generations`, `/v1/images/edits` | no |
+| `video` | `minimax-h3` | `/v1/video/generations` | no |
+| `decision` | — | `/v1/systemone` | sí |
+| `audio-generation` | `yue2-3b` (experimental) | `/v1/audio/music`, `/v1/audio/sound-effects` | no |
+| `frame-postprocess` | — (experimental) | `/v1/images/upscale`, `/v1/videos/upscale`, `/v1/videos/interpolate` | no |
+| `object-generation` | — (experimental) | `/v1/3d/generations` | no |
+
+«Contexto: no» significa que Gufo no admite `--context` ahí: strix-serve no lo
+pasa, y si lo indicas a mano lo rechaza. Todas las rutas funcionan también en
+LiteLLM (4000), con la clave. Las de audio, imagen, embeddings y rerank se
+enrutan por `model` (`gufo/<id>-<modalidad>`), así que puede haber varias
+instancias; las demás van a la primera instancia de esa modalidad. LiteLLM solo
+publica las rutas de lo que esté levantado.
+
+Que quepan es cosa tuya: `minimax-h3` (144 GB) no cabe en la GPU y
+`qwen-image-2.1` (33 GB) va muy justo junto a un LLM grande. Si no carga, `add`
+retira la instancia y el LLM sigue.
 
 ### Voz a la vez que el LLM (ASR y TTS)
 

@@ -545,29 +545,69 @@ static void set_comp(const char *name, int on) {
  * Un mismo modelo puede estar varias veces con modalidades distintas, asi que
  * la clave de una instancia es el par (id, modalidad). */
 
-static const char *const GUFO_MODALITIES[] = {
-  "llm", "embedding", "rerank", "asr", "tts", "image", "audio", "video",
-  "decision", NULL
+/* que admite `gufo serve <modalidad>` y como la llama LiteLLM */
+typedef struct {
+  const char *name;
+  int ctx;           /* admite --context */
+  int mmproj;        /* admite --mmproj */
+  int dir;           /* --model es siempre una carpeta, no un .gguf */
+  const char *mode;  /* model_info.mode de LiteLLM; NULL si no tiene */
+} Modality;
+
+static const Modality MODALITIES[] = {
+  {"llm",               1, 1, 0, NULL}, /* chat: el modo por defecto */
+  {"embedding",         0, 0, 1, "embedding"},
+  {"rerank",            0, 0, 1, "rerank"},
+  {"asr",               1, 1, 0, "audio_transcription"},
+  {"tts",               1, 1, 0, "audio_speech"},
+  {"image",             0, 0, 1, "image_generation"},
+  {"video",             0, 0, 1, "video_generation"},
+  {"decision",          1, 1, 0, "decisions"},
+  {"audio-generation",  0, 0, 1, NULL},
+  {"frame-postprocess", 0, 0, 1, NULL},
+  {"object-generation", 0, 0, 1, NULL},
+  {NULL, 0, 0, 0, NULL}
 };
 
 typedef struct {
   char *id;
-  long ctx;         /* 0 = el que traiga gufo por defecto (solo asr/tts) */
-  const char *mod;  /* una de GUFO_MODALITIES */
+  long ctx;         /* 0 = el que traiga gufo por defecto (los que no son llm) */
+  const char *mod;  /* nombre en MODALITIES */
 } Inst;
 
 static const char *modality_of(const char *s) { /* NULL si no es modalidad */
   int i;
-  for (i = 0; s && GUFO_MODALITIES[i]; i++)
-    if (!strcmp(GUFO_MODALITIES[i], s)) return GUFO_MODALITIES[i];
+  if (s && !strcmp(s, "audio")) s = "audio-generation"; /* nombre anterior */
+  for (i = 0; s && MODALITIES[i].name; i++)
+    if (!strcmp(MODALITIES[i].name, s)) return MODALITIES[i].name;
   return NULL;
+}
+
+/* modalidad de los modelos del catalogo de gufo que no son de texto */
+static const char *catalog_modality(const char *id) {
+  static const struct { const char *prefix, *mod; } CATALOG[] = {
+    {"embeddinggemma", "embedding"}, {"qwen3-reranker", "rerank"},
+    {"qwen3-asr", "asr"}, {"qwen3-tts", "tts"}, {"qwen-image", "image"},
+    {"minimax-h3", "video"}, {"yue2", "audio-generation"}, {NULL, NULL}};
+  int i;
+  for (i = 0; CATALOG[i].prefix; i++)
+    if (has_prefix(id, CATALOG[i].prefix)) return CATALOG[i].mod;
+  return "llm";
+}
+
+static const Modality *modality_info(const char *mod) {
+  int i;
+  for (i = 0; MODALITIES[i].name; i++)
+    if (!strcmp(MODALITIES[i].name, mod)) return &MODALITIES[i];
+  return &MODALITIES[0];
 }
 
 static int is_llm(const char *mod) { return !strcmp(mod, "llm"); }
 
-/* asr y tts: contexto propio (por fragmento de audio), no el de un LLM */
-static int is_speech(const char *mod) {
-  return !strcmp(mod, "asr") || !strcmp(mod, "tts");
+/* corta si se pide contexto para una modalidad cuyo servidor no lo admite */
+static void need_ctx_support(const char *mod) {
+  if (!modality_info(mod)->ctx)
+    die("la modalidad %s de gufo no admite contexto; quitalo", mod);
 }
 
 static Inst *read_extras(int *count) {
@@ -706,7 +746,7 @@ static int port_of(const char *m, const char *mod) {
 }
 
 /* modalidad del modelo principal, en `modality`: "<modalidad> [ctx]". Sin
- * archivo es llm. El contexto solo se guarda ahi para asr/tts. */
+ * archivo es llm. El contexto guardado ahi no es el de un LLM (ese va en `contexts`). */
 static const char *main_modality(long *ctx) {
   char *s = read_file(MODFILE), *t;
   const char *mod = s ? modality_of(strtok(s, " \t\r\n")) : NULL;
@@ -719,8 +759,7 @@ static const char *main_modality(long *ctx) {
 static void set_main_modality(const char *mod, long ctx) {
   char *s;
   if (is_llm(mod)) { unlink(MODFILE); return; }
-  s = is_speech(mod) && ctx > 0 ? xasprintf("%s %ld\n", mod, ctx)
-                                : xasprintf("%s\n", mod);
+  s = ctx > 0 ? xasprintf("%s %ld\n", mod, ctx) : xasprintf("%s\n", mod);
   write_file(MODFILE, s);
   free(s);
 }
@@ -912,9 +951,9 @@ static char *weights_of(const char *m, const char *mod) {
   char *dir = xasprintf("%s/%s", MODELS, m);
   char *f;
   if (is_gufo_model(m)) { free(dir); return xstrdup(m); }
-  f = find_gguf(dir, 0);
-  /* asr y tts admiten la carpeta del modelo (Qwen3-ASR/TTS van en safetensors) */
-  if (!f && is_speech(mod)) { free(dir); return xasprintf("/models/%s", m); }
+  f = modality_info(mod)->dir ? NULL : find_gguf(dir, 0);
+  /* fuera de los LLM el modelo puede ser una carpeta (safetensors, diffusers) */
+  if (!f && !is_llm(mod)) { free(dir); return xasprintf("/models/%s", m); }
   if (!f) die("no hay ningun .gguf de pesos en %s (modelo propio)", dir);
   {
     char *r = xasprintf("/models/%s/%s", m, f);
@@ -1113,8 +1152,8 @@ static void gufo_unit(const char *m, const char *mod, const char *unit, int port
   while (names && names[n]) n++;
   if (n == 0) die("gufo_unit sin nombres");
   {
-    /* asr/tts no usan cache de prompts: no cuentan para repartirla, y asi
-     * anadir una no cambia (ni reinicia) la unidad del LLM */
+    /* solo los LLM usan cache de prompts: los demas no cuentan para repartirla,
+     * y asi anadir uno no cambia (ni reinicia) la unidad del LLM */
     int cnt = 0;
     Inst *x = read_extras(&cnt);
     llms = is_llm(main_modality(NULL));
@@ -1123,9 +1162,10 @@ static void gufo_unit(const char *m, const char *mod, const char *unit, int port
   }
   buf_init(&args);
   buf_add(&args, "gufo serve --host 0.0.0.0 --port 8080 %s --model %s", mod, w);
-  /* en asr/tts el contexto es por fragmento de audio: sin uno explicito manda
-   * el de gufo, no los 256k de un LLM */
-  if (!is_speech(mod) || ctx > 0) buf_add(&args, " --context %ld", ctx);
+  /* fuera de los LLM, sin contexto explicito manda el de gufo (no los 256k de
+   * un LLM), y varias modalidades ni siquiera admiten la opcion */
+  if (is_llm(mod) || (ctx > 0 && modality_info(mod)->ctx))
+    buf_add(&args, " --context %ld", ctx);
   for (i = 0; i < n; i++)
     buf_add(&args, " --served-model-name %s", names[i]);
   /* con varios LLM, limitar la cache en RAM de cada uno */
@@ -1136,7 +1176,7 @@ static void gufo_unit(const char *m, const char *mod, const char *unit, int port
     if (draft)
       buf_add(&args, " --speculative dflash2 --dflash-model /models/%s/%s", m, draft);
   }
-  mm = find_gguf(dir, 2);
+  mm = modality_info(mod)->mmproj ? find_gguf(dir, 2) : NULL;
   if (mm)
     buf_add(&args, " --mmproj /models/%s/%s", m, mm);
   buf_init(&b);
@@ -1257,18 +1297,19 @@ static void litellm_entry(Buf *b, const char *name, const char *contenedor,
   buf_add(b,
     "  - model_name: %s\n"
     "    litellm_params:\n"
-    "      model: openai/%s\n"
+    "      model: %s/%s\n"
     "      api_base: http://%s:%d/v1\n"
     "      api_key: none\n",
-    name, name, contenedor, cport);
+    /* el proveedor openai de LiteLLM no sabe de rerank; hosted_vllm si */
+    name, !strcmp(mod, "rerank") ? "hosted_vllm" : "openai", name, contenedor,
+    cport);
   /* sin `mode`, LiteLLM comprobaria la salud con un chat */
-  if (is_speech(mod))
-    buf_add(b, "    model_info:\n      mode: %s\n",
-            !strcmp(mod, "asr") ? "audio_transcription" : "audio_speech");
+  if (modality_info(mod)->mode)
+    buf_add(b, "    model_info:\n      mode: %s\n", modality_info(mod)->mode);
 }
 
 /* contenedor que atiende una modalidad: el principal si es la suya, si no la
- * primera instancia adicional que la sirva, y si no hay, el principal */
+ * primera instancia adicional que la sirva; NULL si no hay */
 static char *host_for(const char *mod) {
   char *r = NULL;
   int n = 0, i;
@@ -1278,8 +1319,29 @@ static char *host_for(const char *mod) {
   for (i = 0; i < n && !r; i++)
     if (!strcmp(x[i].mod, mod)) r = slug(x[i].id, mod);
   free_extras(x, n);
-  return r ? r : xstrdup("stack-gufo");
+  return r;
 }
+
+/* rutas de Gufo que LiteLLM reenvia tal cual. Las que LiteLLM ya conoce
+ * (audio, embeddings, rerank, imagenes) las enruta antes el por `model`. */
+static const struct { const char *path, *mod; int sub; } ROUTES[] = {
+  {"/v1/images/generations", "image", 0},
+  {"/v1/images/edits", "image", 0},
+  {"/v1/audio/speech", "tts", 0},
+  {"/v1/audio/transcriptions", "asr", 0},
+  {"/v1/systemone", "decision", 0},
+  {"/v1/embeddings", "embedding", 0},
+  {"/v1/rerank", "rerank", 0},
+  /* trabajos: tambien las subrutas, para consultar su estado */
+  {"/v1/video/generations", "video", 1},
+  {"/v1/audio/music", "audio-generation", 1},
+  {"/v1/audio/sound-effects", "audio-generation", 1},
+  {"/v1/images/upscale", "frame-postprocess", 1},
+  {"/v1/videos/upscale", "frame-postprocess", 1},
+  {"/v1/videos/interpolate", "frame-postprocess", 1},
+  {"/v1/3d/generations", "object-generation", 1},
+  {NULL, NULL, 0}
+};
 
 static void litellm_config(void) {
   char *m = model();
@@ -1312,38 +1374,22 @@ static void litellm_config(void) {
     free(u);
   }
   free_extras(x, n);
-  
-  /* Agregar pass-through endpoints para Gufo (solo si no es Halogen) */
-  if (!halogen) {
-    char *tts = host_for("tts"), *asr = host_for("asr");
-    buf_add(&b, "\n# Pass-through endpoints para modalidades de Gufo\n");
-    buf_add(&b, "general_settings:\n");
-    buf_add(&b, "  master_key: os.environ/LITELLM_MASTER_KEY\n");
-    buf_add(&b, "  pass_through_endpoints:\n");
-    buf_add(&b, "    - path: \"/v1/images/*\"\n");
-    buf_add(&b, "      target: \"http://stack-gufo:8080\"\n");
-    buf_add(&b, "      forward_headers: true\n");
-    buf_add(&b, "    - path: \"/v1/audio/speech\"\n");
-    buf_add(&b, "      target: \"http://%s:8080/v1/audio/speech\"\n", tts);
-    buf_add(&b, "      forward_headers: true\n");
-    buf_add(&b, "    - path: \"/v1/audio/transcriptions\"\n");
-    buf_add(&b, "      target: \"http://%s:8080/v1/audio/transcriptions\"\n", asr);
-    buf_add(&b, "      forward_headers: true\n");
-    buf_add(&b, "    - path: \"/v1/systemone\"\n");
-    buf_add(&b, "      target: \"http://stack-gufo:8080\"\n");
-    buf_add(&b, "      forward_headers: true\n");
-    buf_add(&b, "    - path: \"/v1/embeddings\"\n");
-    buf_add(&b, "      target: \"http://stack-gufo:8080\"\n");
-    buf_add(&b, "      forward_headers: true\n");
-    buf_add(&b, "    - path: \"/v1/rerank\"\n");
-    buf_add(&b, "      target: \"http://stack-gufo:8080\"\n");
-    buf_add(&b, "      forward_headers: true\n");
-    free(tts);
-    free(asr);
-  } else {
-    buf_add(&b, "general_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n");
+  buf_add(&b, "\ngeneral_settings:\n"
+              "  master_key: os.environ/LITELLM_MASTER_KEY\n");
+  /* solo las rutas de las modalidades que alguien sirve */
+  n = 0;
+  for (i = 0; !halogen && ROUTES[i].path; i++) {
+    char *h = host_for(ROUTES[i].mod);
+    if (!h) continue;
+    if (!n++) buf_add(&b, "  pass_through_endpoints:\n");
+    buf_add(&b,
+      "    - path: \"%s\"\n"
+      "      target: \"http://%s:8080%s\"\n"
+      "      forward_headers: true\n%s",
+      ROUTES[i].path, h, ROUTES[i].path,
+      ROUTES[i].sub ? "      include_subpath: true\n" : "");
+    free(h);
   }
-  
   {
     char *p = xasprintf("%s/litellm.yaml", HERE);
     write_file(p, b.s);
@@ -1497,7 +1543,7 @@ static void write_units(void) {
     gn[1] = "local";
     gn[2] = NULL;
     gufo_unit(m, mod, "stack-gufo", bind_port(),
-              is_speech(mod) ? sctx : atol(ctx), gn);
+              is_llm(mod) ? atol(ctx) : sctx, gn);
     free(g1);
     free(ctx);
     free(m);
@@ -1554,7 +1600,7 @@ static void list_running(void) {
   const char *mod = halogen ? "llm" : main_modality(&sctx);
   char *m = halogen ? halo_served() : model();
   char *ctx = halogen ? ctx_of("halogen")
-              : is_speech(mod) ? ctx_cell(sctx) : ctx_of(m);
+              : is_llm(mod) ? ctx_of(m) : ctx_cell(sctx);
   char *lip = lan_on() ? lan_ip() : NULL;
   Inst *x;
   int n = 0, i;
@@ -1784,7 +1830,7 @@ static void usage_up(void) {
     "  --dry-run         imprime la unidad del motor y no arranca nada\n"
     "  --force, --yes    no pregunta: libera la GPU si hace falta\n"
     "\n"
-    "Voz junto al LLM: <id>:asr y <id>:tts (strix-serve up <llm> <id>:asr).\n"
+    "Otra modalidad junto al LLM: <id>:<modalidad> (strix-serve up <llm> <id>:asr).\n"
     "Sin modelo y con el motor en halogen, `up` repite halogen.\n");
 }
 
@@ -2164,7 +2210,9 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
   char *m;
 
   list = installed(&nlist);
-  if (nlist == 0) {
+  if (argc == 0 && !is_llm(modality)) /* el menu solo conoce los de texto */
+    die("indica el modelo: strix-serve up --%s <id>", modality);
+  if (nlist == 0 && argc == 0) {
     fprintf(stderr,
       "No tienes ningun modelo instalado. Anade primero alguno:\n"
       "  strix-serve models                        # ver disponibles\n"
@@ -2285,13 +2333,14 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
     if (!sel[i].mod) sel[i].mod = modality;
   /* contexto de cada uno */
   for (i = 0; i < nsel; i++) {
-    if (sel[i].set) continue;
     /* -c es para los LLM, salvo que se pida la modalidad para todos (--asr) */
-    if (is_speech(sel[i].mod)) {
-      sel[i].ctx = is_speech(modality) ? c : 0;
+    if (!is_llm(sel[i].mod)) {
+      if (!sel[i].set) sel[i].ctx = is_llm(modality) ? 0 : c;
       sel[i].set = 1;
+      if (sel[i].ctx) need_ctx_support(sel[i].mod);
       continue;
     }
+    if (sel[i].set) continue;
     if (c) { sel[i].ctx = c; sel[i].set = 1; continue; }
     sel[i].ctx = atol(ctx_of(sel[i].id));
     sel[i].set = 1;
@@ -2306,7 +2355,8 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
       }
     }
   }
-  for (i = 0; i < nsel; i++) check_ctx(sel[i].id, sel[i].ctx);
+  for (i = 0; i < nsel; i++)
+    if (is_llm(sel[i].mod)) check_ctx(sel[i].id, sel[i].ctx);
 
   if (o->dry) { /* solo imprime lo que haria; no toca nada */
     print_dry(sel[0].id, sel[0].mod, "stack-gufo", bind_port(), sel[0].ctx);
@@ -2360,7 +2410,7 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
   }
   set_main_modality(sel[0].mod, sel[0].ctx);
   for (i = 0; i < nsel; i++) /* `contexts` es de los LLM: el id puede repetirse */
-    if (!is_speech(sel[i].mod)) set_ctx(sel[i].id, sel[i].ctx);
+    if (is_llm(sel[i].mod)) set_ctx(sel[i].id, sel[i].ctx);
   for (i = 1; i < nsel; i++) append_extra(sel[i].id, sel[i].ctx, sel[i].mod);
   /* el motor queda fijado como gufo (y la NPU, apagada) */
   set_engine("gufo");
@@ -2429,7 +2479,7 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
 /* argumento de `up` que repite una instancia: <id>, <id>:asr o <id>:asr:<ctx> */
 static char *model_token(const char *id, long ctx, const char *mod) {
   if (is_llm(mod)) return xstrdup(id);
-  if (is_speech(mod) && ctx > 0) return xasprintf("%s:%s:%ld", id, mod, ctx);
+  if (ctx > 0 && modality_info(mod)->ctx) return xasprintf("%s:%s:%ld", id, mod, ctx);
   return xasprintf("%s:%s", id, mod);
 }
 
@@ -2506,11 +2556,7 @@ static void cmd_up(int argc, char **argv) {
       if (i + 1 >= argc) die("falta el nombre despues de --profile");
       free(o.profile);
       o.profile = xstrdup(argv[++i]);
-    } else if (!strcmp(a, "--llm") || !strcmp(a, "--image") || 
-               !strcmp(a, "--audio") || !strcmp(a, "--video") ||
-               !strcmp(a, "--embedding") || !strcmp(a, "--rerank") ||
-               !strcmp(a, "--decision") || !strcmp(a, "--tts") ||
-               !strcmp(a, "--asr")) {
+    } else if (has_prefix(a, "--") && modality_of(a + 2)) {
       modality = modality_of(a + 2); /* saltar "--" */
     } else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
       usage_up();
@@ -2533,7 +2579,7 @@ static void cmd_up(int argc, char **argv) {
   
   /* Si se especifico una modalidad, solo funciona con Gufo */
   if (!is_llm(modality) && o.halogen) {
-    die("las modalidades (--image, --audio, --video, etc.) solo funcionan con Gufo.\n"
+    die("las modalidades (--image, --tts, --video, etc.) solo funcionan con Gufo.\n"
         "Usa: strix-serve up --gufo --%s", modality);
   }
   
@@ -2626,7 +2672,7 @@ static void reload(void) { /* regenera y reinicia solo lo que cambio */
 
 static int port_busy(int port); /* seccion doctor */
 
-/* [asr|tts|llm] <id>, con o sin "--": devuelve la modalidad y la quita de argv.
+/* [modalidad] <id>, con o sin "--": devuelve la modalidad y la quita de argv.
  * Con un solo argumento es siempre el id. NULL = no se indico. */
 static const char *take_modality(int *argc, char ***argv) {
   const char *a, *mod;
@@ -2634,15 +2680,13 @@ static const char *take_modality(int *argc, char ***argv) {
   a = (*argv)[0];
   mod = modality_of(has_prefix(a, "--") ? a + 2 : a);
   if (!mod) return NULL;
-  if (!is_llm(mod) && !is_speech(mod))
-    die("'add' y 'remove' admiten las modalidades llm, asr y tts, no '%s'", mod);
   (*argc)--;
   (*argv)++;
   return mod;
 }
 
 static void cmd_add(int argc, char **argv) {
-  static const char *const USO = "add [asr|tts] <id> [contexto] [--dry-run]";
+  static const char *const USO = "add [modalidad] <id> [contexto] [--dry-run]";
   const char *m, *mod;
   char *path, *u, *pub;
   int port, n = 0, i, k = 0, dry = 0;
@@ -2674,9 +2718,11 @@ static void cmd_add(int argc, char **argv) {
   /* p. ej. el LLM "x-asr" y "x" como asr darian la misma unidad */
   if (unit_in_use(u))
     die("otra instancia ya usa el nombre %s; renombra la carpeta del modelo", u);
-  if (argc > 1) ctx = parse_ctx(argv[1]);
-  else if (!is_speech(mod)) ctx = atol(ctx_of(m));
-  if (!is_speech(mod)) check_ctx(m, ctx);
+  if (argc > 1) {
+    need_ctx_support(mod);
+    ctx = parse_ctx(argv[1]);
+  } else if (is_llm(mod)) ctx = atol(ctx_of(m));
+  if (is_llm(mod)) check_ctx(m, ctx);
   x = read_extras(&n);
   free_extras(x, n);
   port = bind_port() + n + 1;
@@ -2688,7 +2734,7 @@ static void cmd_add(int argc, char **argv) {
   if (port_busy(port))
     die("el puerto %d, que le toca a esta instancia, lo ocupa otro programa.\n"
         "Paralo o mueve el stack: strix-serve up --port <otro>", port);
-  if (!is_speech(mod)) set_ctx(m, ctx);
+  if (is_llm(mod)) set_ctx(m, ctx);
   append_extra(m, ctx, mod);
   reload();
   pub = public_name(m, mod);
@@ -2717,7 +2763,7 @@ static void cmd_remove(int argc, char **argv) {
   const char *m, *mod = take_modality(&argc, &argv);
   int n = 0, i, hits = 0;
   Inst *x;
-  if (argc < 1 || !*argv[0]) die_usage("remove", "remove [asr|tts] <id>");
+  if (argc < 1 || !*argv[0]) die_usage("remove", "remove [modalidad] <id>");
   m = argv[0];
   if (!mod) { /* sin modalidad: el LLM si esta, o la unica que haya */
     x = read_extras(&n);
@@ -2729,7 +2775,7 @@ static void cmd_remove(int argc, char **argv) {
     free_extras(x, n);
     if (hits > 1 && !is_llm(mod))
       die("'%s' esta levantado con varias modalidades; indica cual:\n"
-          "  strix-serve remove asr|tts %s", m, m);
+          "  strix-serve remove <modalidad> %s", m, m);
   }
   if (!mod || !is_extra(m, mod))
     die("'%s' no es una instancia adicional%s%s (ver: strix-serve ps)", m,
@@ -3029,7 +3075,11 @@ static void cmd_install(int argc, char **argv) {
   args[1] = "install";
   args[2] = id;
   rc = gufo_cli(3, (char **)args);
-  if (rc == 0) printf("Activalo con: strix-serve use %s\n", id);
+  if (rc == 0) {
+    const char *mod = catalog_modality(id);
+    if (is_llm(mod)) printf("Activalo con: strix-serve use %s\n", id);
+    else printf("Activalo junto al LLM con: strix-serve add %s %s\n", mod, id);
+  }
   exit(rc);
 }
 
@@ -3717,6 +3767,7 @@ static void usage(void) {
 "strix-serve up --gufo --rerank  levantar Gufo en modo reranking\n"
 "strix-serve up --gufo --decision levantar Gufo en modo decisiones\n"
 "strix-serve up --gufo --video   levantar Gufo en modo video\n"
+"  y las experimentales: --audio-generation --frame-postprocess --object-generation\n"
 "strix-serve up --halogen [repo_o_hgn]\n"
 "                                usar halogen (Qwen3.8-Flash-Next en Strix Halo)\n"
 "  opciones de up: --profile <n> --port <n> --npu --chat/--no-chat\n"
@@ -3739,9 +3790,13 @@ static void usage(void) {
 "# Modelo propio (no viene de gufo model install):\n"
 "#   copia su .gguf a ~/.strix-serve/engines/gufo/models/<id>/ y usalo con use|add <id>\n"
 "strix-serve add <id> [contexto] levantar otro modelo a la vez\n"
-"strix-serve add asr|tts <id>    servir ese modelo como voz a texto / texto a voz,\n"
-"                                a la vez que el LLM (--dry-run: solo la unidad)\n"
-"strix-serve remove [asr|tts] <id>\n"
+"strix-serve add <modalidad> <id>\n"
+"                                otra instancia de gufo que no es un LLM, a la vez\n"
+"                                que el principal: asr, tts, embedding, rerank,\n"
+"                                image, video, decision, audio-generation,\n"
+"                                frame-postprocess, object-generation\n"
+"                                (--dry-run: solo imprime la unidad)\n"
+"strix-serve remove [modalidad] <id>\n"
 "                                detener una instancia adicional\n"
 "strix-serve ps                  modelos elegidos y su estado\n"
 "strix-serve metrics             tok/s, KV y drafter por instancia\n"

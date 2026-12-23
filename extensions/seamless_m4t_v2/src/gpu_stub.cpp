@@ -1,0 +1,19 @@
+// Sin HIP: todo en la CPU.
+#include "gpu.hpp"
+
+namespace seamless::gpu {
+bool Enabled() { return false; }
+std::string DeviceName() { return ""; }
+bool Linear(const float*, int, const float*, const float*, int, int, float*) { return false; }
+bool Attention(const float*, int, const float*, const float*, int, int, int, bool,
+               int, const float*, int, int, float*) {
+  return false;
+}
+void ReleaseAll() {}
+Stats GetStats() { return {}; }
+std::unique_ptr<DecodeSession> CreateDecodeSession(
+    const DecoderRef&, int, int, const std::vector<const float*>&,
+    const std::vector<const float*>&) {
+  return nullptr;
+}
+}  // namespace seamless::gpu

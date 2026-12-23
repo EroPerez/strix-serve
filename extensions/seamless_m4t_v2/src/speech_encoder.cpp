@@ -1,6 +1,8 @@
 #pragma GCC optimize("O3")
 #include "speech_encoder.hpp"
 
+#include "kernels.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -13,281 +15,6 @@
 namespace seamless {
 namespace {
 
-// ---------------------------------------------------------------------------
-// Paralelismo sencillo: reparte [0, n) en bloques contiguos entre hilos.
-// ---------------------------------------------------------------------------
-// Hilos de calculo: los nucleos fisicos (SMT no ayuda en GEMM). Se puede
-// forzar con SEAMLESS_M4T_THREADS.
-int NumThreads() {
-  static const int n = [] {
-    if (const char* env = std::getenv("SEAMLESS_M4T_THREADS")) {
-      const int v = std::atoi(env);
-      if (v > 0) return std::min(v, 256);
-    }
-    int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
-    // Con SMT activo cpu0 comparte nucleo con otro hilo ("0,16" o "0-1").
-    if (std::FILE* f = std::fopen(
-            "/sys/devices/system/cpu/cpu0/topology/thread_siblings_list", "r")) {
-      char buf[64] = {};
-      if (std::fgets(buf, sizeof buf, f) != nullptr &&
-          (std::strchr(buf, ',') != nullptr || std::strchr(buf, '-') != nullptr))
-        hw = std::max(1, hw / 2);
-      std::fclose(f);
-    }
-    return std::min(hw, 64);
-  }();
-  return n;
-}
-
-template <class F>
-void ParallelFor(std::int64_t n, F&& fn) {
-  const std::int64_t threads = std::min<std::int64_t>(NumThreads(), n);
-  if (threads <= 1) {
-    if (n > 0) fn(std::int64_t{0}, n);
-    return;
-  }
-  const std::int64_t chunk = (n + threads - 1) / threads;
-  std::vector<std::thread> pool;
-  pool.reserve(static_cast<std::size_t>(threads) - 1);
-  for (std::int64_t i = 1; i < threads; ++i) {
-    const std::int64_t b = i * chunk;
-    const std::int64_t e = std::min(n, b + chunk);
-    if (b < e) pool.emplace_back([&fn, b, e] { fn(b, e); });
-  }
-  fn(std::int64_t{0}, std::min(n, chunk));
-  for (auto& t : pool) t.join();
-}
-
-// ---------------------------------------------------------------------------
-// Bloques de calculo
-// ---------------------------------------------------------------------------
-struct LayerNorm {
-  std::vector<float> gamma, beta;
-};
-
-struct Linear {
-  std::vector<float> w;  // [out, in]
-  std::vector<float> b;  // [out] o vacio
-  int out = 0, in = 0;
-};
-
-int Pad4(int rows) { return (rows + 3) & ~3; }
-
-// Perfil por categoria (solo informativo; se imprime con SEAMLESS_M4T_PROFILE).
-struct Profile {
-  double gemm = 0, attn = 0, conv = 0, norm = 0, other = 0;
-};
-thread_local Profile g_profile;
-double NowMs() {
-  return std::chrono::duration<double, std::milli>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
-struct Timed {
-  double* sink;
-  double t0 = NowMs();
-  explicit Timed(double* s) : sink(s) {}
-  ~Timed() { *sink += NowMs() - t0; }
-};
-
-// Vector de 16 floats (64 bytes): un registro zmm con AVX-512, dos ymm con
-// AVX2, cuatro xmm en el codigo generico.
-typedef float V16 __attribute__((vector_size(64), aligned(4)));
-
-// y[rows, out] = x[rows, in] * w^T + b. rows y out multiplos de 4.
-// Cada paso calcula 4x4 productos punto con 16 acumuladores vectoriales.
-__attribute__((target_clones("avx512f", "avx2", "default"))) void
-GemmBlocks(const float* __restrict x, int rows, int in,
-           const float* __restrict w, int jb0, int jb1,
-           const float* __restrict bias, float* __restrict y, int out) {
-  constexpr int V = 16;
-  const int kvec = in & ~(V - 1);
-  for (int jb = jb0; jb < jb1; ++jb) {
-    const float* w0 = w + static_cast<std::size_t>(jb) * 4 * in;
-    for (int t = 0; t < rows; t += 4) {
-      V16 acc[4][4];
-      for (int a = 0; a < 4; ++a)
-        for (int b = 0; b < 4; ++b) acc[a][b] = V16{};
-      const float* xr[4];
-      const float* wr[4];
-      for (int a = 0; a < 4; ++a) xr[a] = x + static_cast<std::size_t>(t + a) * in;
-      for (int b = 0; b < 4; ++b) wr[b] = w0 + static_cast<std::size_t>(b) * in;
-      for (int k = 0; k < kvec; k += V) {
-        V16 xv[4], wv[4];
-        for (int a = 0; a < 4; ++a) xv[a] = *reinterpret_cast<const V16*>(xr[a] + k);
-        for (int b = 0; b < 4; ++b) wv[b] = *reinterpret_cast<const V16*>(wr[b] + k);
-        for (int a = 0; a < 4; ++a)
-          for (int b = 0; b < 4; ++b) acc[a][b] += xv[a] * wv[b];
-      }
-      for (int a = 0; a < 4; ++a) {
-        for (int b = 0; b < 4; ++b) {
-          float s = 0.0f;
-          for (int l = 0; l < V; ++l) s += acc[a][b][l];
-          for (int k = kvec; k < in; ++k) s += xr[a][k] * wr[b][k];
-          const int j = jb * 4 + b;
-          y[static_cast<std::size_t>(t + a) * out + j] =
-              s + (bias != nullptr ? bias[j] : 0.0f);
-        }
-      }
-    }
-  }
-}
-
-void Forward(const float* x, int rows, const Linear& l, float* y) {
-  Timed timed(&g_profile.gemm);
-  const int rp = Pad4(rows);
-  const float* bias = l.b.empty() ? nullptr : l.b.data();
-  // Bloques de filas de ~256 KB: la activacion se queda en la cache L2 mientras
-  // se recorren los pesos de este hilo.
-  const int chunk = std::max(4, ((256 * 1024) / (l.in * 4)) & ~3);
-  ParallelFor(l.out / 4, [&](std::int64_t b, std::int64_t e) {
-    for (int t0 = 0; t0 < rp; t0 += chunk) {
-      GemmBlocks(x + static_cast<std::size_t>(t0) * l.in,
-                 std::min(chunk, rp - t0), l.in, l.w.data(),
-                 static_cast<int>(b), static_cast<int>(e), bias,
-                 y + static_cast<std::size_t>(t0) * l.out, l.out);
-    }
-  });
-}
-
-void ApplyLayerNorm(const float* x, int rows, int dim, const LayerNorm& ln,
-                    float* y) {
-  Timed timed(&g_profile.norm);
-  ParallelFor(rows, [&](std::int64_t b, std::int64_t e) {
-    for (std::int64_t r = b; r < e; ++r) {
-      const float* xr = x + r * dim;
-      float* yr = y + r * dim;
-      double mean = 0.0;
-      for (int i = 0; i < dim; ++i) mean += xr[i];
-      mean /= dim;
-      double var = 0.0;
-      for (int i = 0; i < dim; ++i) {
-        const double d = xr[i] - mean;
-        var += d * d;
-      }
-      var /= dim;
-      const float rstd = static_cast<float>(1.0 / std::sqrt(var + 1e-5));
-      const float m = static_cast<float>(mean);
-      for (int i = 0; i < dim; ++i)
-        yr[i] = (xr[i] - m) * rstd * ln.gamma[i] + ln.beta[i];
-    }
-  });
-}
-
-inline float Sigmoid(float v) { return 1.0f / (1.0f + std::exp(-v)); }
-
-void Silu(float* x, int rows, int dim) {
-  ParallelFor(rows, [&](std::int64_t b, std::int64_t e) {
-    for (std::int64_t r = b; r < e; ++r) {
-      float* xr = x + r * dim;
-      for (int i = 0; i < dim; ++i) xr[i] = xr[i] * Sigmoid(xr[i]);
-    }
-  });
-}
-
-void Relu(float* x, int rows, int dim) {
-  for (std::int64_t i = 0; i < static_cast<std::int64_t>(rows) * dim; ++i)
-    x[i] = x[i] > 0.0f ? x[i] : 0.0f;
-}
-
-// dst += scale * src sobre rows*dim valores.
-void AddScaled(float* dst, const float* src, int rows, int dim, float scale) {
-  const std::int64_t n = static_cast<std::int64_t>(rows) * dim;
-  ParallelFor(n / 1024 + 1, [&](std::int64_t b, std::int64_t e) {
-    const std::int64_t lo = b * 1024, hi = std::min(n, e * 1024);
-    for (std::int64_t i = lo; i < hi; ++i) dst[i] += scale * src[i];
-  });
-}
-
-// y[r, c] = a[r, c] * sigmoid(a[r, half + c]) con a:[rows, 2*half].
-void Glu(const float* a, int rows, int half, float* y) {
-  ParallelFor(rows, [&](std::int64_t b, std::int64_t e) {
-    for (std::int64_t r = b; r < e; ++r) {
-      const float* ar = a + r * 2 * half;
-      float* yr = y + r * half;
-      for (int c = 0; c < half; ++c) yr[c] = ar[c] * Sigmoid(ar[half + c]);
-    }
-  });
-}
-
-// Producto punto con 16 acumuladores independientes (vectorizable sin
-// -ffast-math).
-inline float Dot(const float* __restrict a, const float* __restrict b, int n) {
-  float acc[16] = {};
-  int d = 0;
-  for (; d + 16 <= n; d += 16)
-    for (int l = 0; l < 16; ++l) acc[l] += a[d + l] * b[d + l];
-  float s = 0.0f;
-  for (int l = 0; l < 16; ++l) s += acc[l];
-  for (; d < n; ++d) s += a[d] * b[d];
-  return s;
-}
-
-// Atencion de la cabeza `h` para las consultas [t0, t1). Todas las consultas
-// de un bloque reutilizan K y V de esa cabeza, que caben en la cache L2.
-__attribute__((target_clones("avx512f", "avx2", "default"))) void
-AttentionHead(const float* __restrict q, const float* __restrict k,
-              const float* __restrict v, int T, int width, int hd, int h,
-              int t0, int t1, const float* __restrict dist, int left,
-              int right, float* __restrict out) {
-  const int P = left + right + 1;
-  const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
-  std::vector<float> scores(static_cast<std::size_t>(T));
-  std::vector<float> qp(static_cast<std::size_t>(P));
-  for (int t = t0; t < t1; ++t) {
-    const float* qh = q + static_cast<std::int64_t>(t) * width + h * hd;
-    if (dist != nullptr)
-      for (int p = 0; p < P; ++p)
-        qp[p] = Dot(qh, dist + static_cast<std::size_t>(p) * hd, hd);
-    float maxv = -INFINITY;
-    for (int r = 0; r < T; ++r) {
-      float s = Dot(qh, k + static_cast<std::int64_t>(r) * width + h * hd, hd) *
-                scale;
-      if (dist != nullptr) s += qp[std::clamp(r - t, -left, right) + left] * scale;
-      scores[r] = s;
-      maxv = std::max(maxv, s);
-    }
-    float sum = 0.0f;
-    for (int r = 0; r < T; ++r) {
-      scores[r] = std::exp(scores[r] - maxv);
-      sum += scores[r];
-    }
-    const float inv = 1.0f / sum;
-    float* oh = out + static_cast<std::int64_t>(t) * width + h * hd;
-    for (int d = 0; d < hd; ++d) oh[d] = 0.0f;
-    for (int r = 0; r < T; ++r) {
-      const float* vh = v + static_cast<std::int64_t>(r) * width + h * hd;
-      const float pr = scores[r] * inv;
-      for (int d = 0; d < hd; ++d) oh[d] += pr * vh[d];
-    }
-  }
-}
-
-// Atencion multi-cabeza. q,k,v: [rows, H*hd]. `dist` ([P, hd], P = left +
-// right + 1) activa el sesgo "relative_key"; nullptr lo desactiva.
-void Attention(const float* q, const float* k, const float* v, int T, int H,
-               int hd, const float* dist, int left, int right, float* out) {
-  Timed timed(&g_profile.attn);
-  const int width = H * hd;
-  // Unidades de trabajo: (cabeza, bloque de consultas).
-  const int blocks = std::max(1, std::min(T, (2 * NumThreads() + H - 1) / H));
-  const int per = (T + blocks - 1) / blocks;
-  ParallelFor(static_cast<std::int64_t>(H) * blocks,
-              [&](std::int64_t b, std::int64_t e) {
-                for (std::int64_t u = b; u < e; ++u) {
-                  const int h = static_cast<int>(u / blocks);
-                  const int t0 = static_cast<int>(u % blocks) * per;
-                  const int t1 = std::min(T, t0 + per);
-                  if (t0 < t1)
-                    AttentionHead(q, k, v, T, width, hd, h, t0, t1, dist,
-                                  left, right, out);
-                }
-              });
-}
-
-// ---------------------------------------------------------------------------
-// Pesos
-// ---------------------------------------------------------------------------
 struct Ffn {
   Linear up, down;
 };
@@ -611,14 +338,6 @@ std::unique_ptr<SpeechEncoder> SpeechEncoder::Load(const TensorSource& source,
 
 namespace {
 
-// Un buffer de activaciones con filas multiplo de 4 (relleno a cero).
-struct Buf {
-  std::vector<float> v;
-  Buf(int rows, int cols)
-      : v(static_cast<std::size_t>(Pad4(rows)) * cols, 0.0f) {}
-  float* get() { return v.data(); }
-};
-
 void RunFfn(const Ffn& f, const float* x, int T, int hidden, int inner,
             bool relu, Buf* mid, float* y) {
   Forward(x, T, f.up, mid->get());
@@ -666,8 +385,8 @@ bool SpeechEncoder::Encode(const float* features, int T,
     Forward(tmp.get(), T, L.attn.q, q.get());
     Forward(tmp.get(), T, L.attn.k, k.get());
     Forward(tmp.get(), T, L.attn.v, v.get());
-    Attention(q.get(), k.get(), v.get(), T, c.heads, hd, L.attn.dist.data(),
-              c.left_positions, c.right_positions, ctx.get());
+    Attention(q.get(), T, k.get(), v.get(), T, c.heads, hd, false, 0,
+              L.attn.dist.data(), c.left_positions, c.right_positions, ctx.get());
     Forward(ctx.get(), T, L.attn.o, tmp2.get());
     AddScaled(h.get(), tmp2.get(), T, H, 1.0f);
     // 3. Modulo de convolucion (depthwise causal, kernel 31)
@@ -675,7 +394,7 @@ bool SpeechEncoder::Encode(const float* features, int T,
     Forward(tmp.get(), T, L.pw1, glu_in.get());
     Glu(glu_in.get(), T, H, glu_out.get());
     {
-      Timed timed(&g_profile.conv);
+      Timed timed(&GlobalProfile().conv);
       const float* g = glu_out.get();
       float* d = tmp.get();
       ParallelFor(T, [&](std::int64_t b, std::int64_t e) {
@@ -752,8 +471,8 @@ bool SpeechEncoder::Encode(const float* features, int T,
     Forward(hs.get(), U, A.attn.q, aq.get());
     Forward(hs.get(), U, A.attn.k, ak.get());
     Forward(hs.get(), U, A.attn.v, av.get());
-    Attention(aq.get(), ak.get(), av.get(), U, c.heads, hd, nullptr, 0, 0,
-              actx.get());
+    Attention(aq.get(), U, ak.get(), av.get(), U, c.heads, hd, false, 0,
+              nullptr, 0, 0, actx.get());
     Forward(actx.get(), U, A.attn.o, at.get());
     // hs = atencion + residual
     for (std::int64_t i = 0; i < static_cast<std::int64_t>(U) * H; ++i)
@@ -777,9 +496,9 @@ bool SpeechEncoder::Encode(const float* features, int T,
     std::fprintf(stderr,
                  "[seamless profile] T=%d gemm %.0f ms, attention %.0f ms, "
                  "depthwise %.0f ms, layernorm %.0f ms\n",
-                 T, g_profile.gemm, g_profile.attn, g_profile.conv,
-                 g_profile.norm);
-    g_profile = Profile{};
+                 T, GlobalProfile().gemm, GlobalProfile().attn, GlobalProfile().conv,
+                 GlobalProfile().norm);
+    GlobalProfile() = Profile{};
   }
   return true;
 }

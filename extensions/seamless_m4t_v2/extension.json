@@ -6,15 +6,33 @@
   "entry": "seamless_m4t_v2_register",
   "registration_target": "gufo_seamless_m4t_v2",
   "depends": [],
-  "platforms": ["linux"],
+  "platforms": [
+    "linux"
+  ],
   "providers": [
     {
       "id": "seamless-m4t-v2",
       "capability": "speech_recognition",
-      "keys": ["gguf:seamless_m4t_v2"],
-      "model_ids": ["seamless-m4t-v2"],
+      "keys": [
+        "gguf:seamless_m4t_v2"
+      ],
+      "model_ids": [
+        "seamless-m4t-v2"
+      ],
       "target": "gufo_seamless_m4t_v2",
       "entry": "seamless_m4t_v2_provider_register"
+    },
+    {
+      "id": "seamless-m4t-v2-tts",
+      "capability": "speech_synthesis",
+      "keys": [
+        "gguf:seamless_m4t_v2"
+      ],
+      "model_ids": [
+        "seamless-m4t-v2-tts"
+      ],
+      "target": "gufo_seamless_m4t_v2",
+      "entry": "seamless_m4t_v2_tts_register"
     }
   ],
   "options": [],
@@ -23,5 +41,7 @@
       "requires": []
     }
   },
-  "licenses": ["LICENSE"]
+  "licenses": [
+    "LICENSE"
+  ]
 }

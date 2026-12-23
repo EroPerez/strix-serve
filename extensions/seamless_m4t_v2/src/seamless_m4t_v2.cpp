@@ -4,20 +4,23 @@
 //   * se registra como proveedor de reconocimiento de voz ("seamless-m4t-v2");
 //   * reconoce un GGUF generado con tools/seamless_to_gguf.py
 //     (general.architecture == "seamless_m4t_v2");
-//   * carga el encoder de voz w2v-BERT 2.0 completo (24 capas conformer +
-//     adaptador) y lo ejecuta sobre el audio (src/speech_encoder.cpp).
+//   * voz -> texto: encoder w2v-BERT 2.0 (24 capas conformer + adaptador) y
+//     decodificador de texto NLLB de 24 capas con busqueda voraz;
+//   * el idioma de la peticion ("language") es el idioma de SALIDA: si es el
+//     mismo que el hablado es una transcripcion (ASR); si es otro, una
+//     traduccion de voz a texto (S2TT). Sin idioma se usa
+//     SEAMLESS_M4T_DEFAULT_LANGUAGE o "eng".
 //
-// Que NO hace todavia: decodificar texto. Transcribe() ejecuta el encoder,
-// informa de lo que obtuvo y devuelve un error que dice que falta el decoder.
+// La logica del modelo vive en src/seamless_model.cpp y no depende de Gufo.
 //
 // Depuracion: con SEAMLESS_M4T_DUMP_DIR=/ruta se escribe cada etapa del
-// encoder como float32 crudo (fbank, proj, layer00..23, enc_norm, adapter,
-// final) para compararla con la referencia de transformers.
+// encoder como float32 crudo para compararla con la referencia de transformers.
 #include <gufo/ext/asr.hpp>
 #include <gufo/ext/audio.hpp>
 #include <gufo/ext/generated/seamless_m4t_v2_constants.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/registry.hpp>
+#include <gufo/ext/tts.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -36,7 +39,7 @@
 #include <variant>
 #include <vector>
 
-#include "speech_encoder.hpp"
+#include "seamless_model.hpp"
 
 namespace {
 
@@ -63,9 +66,11 @@ std::unique_ptr<gufo::core::GgufReader> OpenIfSeamless(const fs::path& path,
   return reader;
 }
 
-// model_root puede ser el propio .gguf o una carpeta que lo contiene.
+// model_root puede ser el propio .gguf o una carpeta que lo contiene. Devuelve
+// el lector y la ruta del archivo elegido.
 std::unique_ptr<gufo::core::GgufReader> OpenModel(std::string_view model_root,
-                                                  std::string* error) {
+                                                  std::string* error,
+                                                  fs::path* chosen = nullptr) {
   const fs::path root{std::string(model_root)};
   std::error_code ec;
   std::vector<fs::path> files;
@@ -84,7 +89,10 @@ std::unique_ptr<gufo::core::GgufReader> OpenModel(std::string_view model_root,
   }
   std::string last_error;
   for (const auto& file : files) {
-    if (auto reader = OpenIfSeamless(file, &last_error)) return reader;
+    if (auto reader = OpenIfSeamless(file, &last_error)) {
+      if (chosen != nullptr) *chosen = file;
+      return reader;
+    }
   }
   if (error != nullptr) *error = last_error;
   return nullptr;
@@ -99,141 +107,6 @@ bool Resolve(std::string_view model_root, std::string* error) {
   return OpenModel(model_root, error) != nullptr;
 }
 
-// ---------------------------------------------------------------------------
-// GGUF -> float32
-// ---------------------------------------------------------------------------
-float HalfToFloat(std::uint16_t h) {
-  const std::uint32_t sign = (h >> 15) & 1u;
-  const std::uint32_t exp = (h >> 10) & 0x1Fu;
-  const std::uint32_t man = h & 0x3FFu;
-  std::uint32_t bits;
-  if (exp == 0) {
-    if (man == 0) {
-      bits = sign << 31;
-    } else {  // subnormal: normalizar
-      int e = -1;
-      std::uint32_t m = man;
-      do {
-        ++e;
-        m <<= 1;
-      } while ((m & 0x400u) == 0);
-      bits = (sign << 31) | (static_cast<std::uint32_t>(127 - 15 - e) << 23) |
-             ((m & 0x3FFu) << 13);
-    }
-  } else if (exp == 31) {
-    bits = (sign << 31) | 0x7F800000u | (man << 13);
-  } else {
-    bits = (sign << 31) | ((exp + 127 - 15) << 23) | (man << 13);
-  }
-  float f;
-  std::memcpy(&f, &bits, sizeof f);
-  return f;
-}
-
-// Convierte los elementos [begin, end) del tensor a float32.
-bool ConvertRange(const gufo::core::GgufTensorInfo& t, std::size_t begin,
-                  std::size_t end, float* dst) {
-  const auto* bytes = static_cast<const std::uint8_t*>(t.data);
-  switch (t.type) {
-    case GgmlType::kF32:
-      std::memcpy(dst, bytes + begin * 4, (end - begin) * 4);
-      return true;
-    case GgmlType::kF16:
-      for (std::size_t i = begin; i < end; ++i) {
-        std::uint16_t h;
-        std::memcpy(&h, bytes + i * 2, 2);
-        dst[i - begin] = HalfToFloat(h);
-      }
-      return true;
-    case GgmlType::kBF16:
-      for (std::size_t i = begin; i < end; ++i) {
-        std::uint16_t h;
-        std::memcpy(&h, bytes + i * 2, 2);
-        const std::uint32_t bits = static_cast<std::uint32_t>(h) << 16;
-        std::memcpy(&dst[i - begin], &bits, 4);
-      }
-      return true;
-    case GgmlType::kQ8_0: {
-      // Bloques de 32: escala f16 + 32 enteros de 8 bits (34 bytes).
-      for (std::size_t i = begin; i < end; ++i) {
-        const std::size_t block = i / 32, lane = i % 32;
-        const std::uint8_t* b = bytes + block * 34;
-        std::uint16_t h;
-        std::memcpy(&h, b, 2);
-        dst[i - begin] = HalfToFloat(h) *
-                         static_cast<float>(static_cast<std::int8_t>(b[2 + lane]));
-      }
-      return true;
-    }
-    default:
-      return false;
-  }
-}
-
-bool TensorToFloat(const gufo::core::GgufTensorInfo& t, seamless::Tensor* out,
-                   std::string* error) {
-  const std::size_t n = static_cast<std::size_t>(t.ElementCount());
-  out->shape.clear();
-  for (auto it = t.dimensions.rbegin(); it != t.dimensions.rend(); ++it)
-    out->shape.push_back(static_cast<std::int64_t>(*it));  // orden de torch
-  out->data.resize(n);
-  const std::size_t chunks =
-      n > (1u << 20) ? std::min<std::size_t>(
-                           std::max(1u, std::thread::hardware_concurrency()), 32)
-                     : 1;
-  // Q8_0 trabaja por bloques: alinear los cortes a 32 elementos.
-  const std::size_t step = (n + chunks - 1) / chunks;
-  const std::size_t aligned = (step + 31) / 32 * 32;
-  std::vector<std::thread> pool;
-  std::vector<char> ok(chunks, 1);
-  for (std::size_t c = 0; c < chunks; ++c) {
-    const std::size_t b = std::min(n, c * aligned), e = std::min(n, b + aligned);
-    if (b >= e) continue;
-    pool.emplace_back([&, c, b, e] {
-      ok[c] = ConvertRange(t, b, e, out->data.data() + b) ? 1 : 0;
-    });
-  }
-  for (auto& th : pool) th.join();
-  for (char v : ok) {
-    if (!v) {
-      if (error != nullptr)
-        *error = std::string(t.name) + ": unsupported tensor type " +
-                 std::string(gufo::core::ToString(t.type));
-      return false;
-    }
-  }
-  return true;
-}
-
-// Entero de los metadatos (con o sin signo), o `fallback`.
-int MetaInt(const gufo::core::GgufReader& r, const std::string& key,
-            int fallback) {
-  const auto* m = r.FindMetadata("seamless_m4t_v2." + key);
-  if (m == nullptr) return fallback;
-  if (const auto* u = std::get_if<std::uint64_t>(&m->value))
-    return static_cast<int>(*u);
-  if (const auto* s = std::get_if<std::int64_t>(&m->value))
-    return static_cast<int>(*s);
-  return fallback;
-}
-
-seamless::EncoderConfig ConfigFromGguf(const gufo::core::GgufReader& r) {
-  seamless::EncoderConfig c;
-  c.hidden = MetaInt(r, "hidden_size", c.hidden);
-  c.heads = MetaInt(r, "speech_encoder_attention_heads", c.heads);
-  c.layers = MetaInt(r, "speech_encoder_layers", c.layers);
-  c.ffn = MetaInt(r, "speech_encoder_intermediate_size", c.ffn);
-  c.conv_kernel = MetaInt(r, "conv_depthwise_kernel_size", c.conv_kernel);
-  c.left_positions = MetaInt(r, "left_max_position_embeddings", c.left_positions);
-  c.right_positions =
-      MetaInt(r, "right_max_position_embeddings", c.right_positions);
-  c.adapter_kernel = MetaInt(r, "adaptor_kernel_size", c.adapter_kernel);
-  c.adapter_stride = MetaInt(r, "adaptor_stride", c.adapter_stride);
-  c.adapter_layers = MetaInt(r, "num_adapter_layers", c.adapter_layers);
-  c.feature_dim = MetaInt(r, "feature_projection_input_dim", c.feature_dim);
-  return c;
-}
-
 double NowMs() {
   using clock = std::chrono::steady_clock;
   return std::chrono::duration<double, std::milli>(
@@ -246,45 +119,8 @@ double NowMs() {
 // ---------------------------------------------------------------------------
 class SeamlessAsrRunner final : public gufo::ext::AsrRunner {
 public:
-  explicit SeamlessAsrRunner(std::unique_ptr<gufo::core::GgufReader> reader)
-      : reader_(std::move(reader)) {}
-
-  // Cuenta tensores por componente, falla si falta alguno y carga el encoder.
-  bool Load(std::string* error) {
-    std::size_t counts[std::size(kComponents)] = {};
-    for (const auto& tensor : reader_->GetTensors()) {
-      for (std::size_t i = 0; i < std::size(kComponents); ++i) {
-        if (tensor.name.starts_with(kComponents[i])) ++counts[i];
-      }
-    }
-    for (std::size_t i = 0; i < std::size(kComponents); ++i) {
-      if (counts[i] == 0) {
-        if (error != nullptr) {
-          *error = "the GGUF has no '" + std::string(kComponents[i]) +
-                   "' tensors";
-        }
-        return false;
-      }
-      summary_ += std::string(kComponents[i]) + std::to_string(counts[i]) + " ";
-    }
-    const double t0 = NowMs();
-    const gufo::core::GgufReader* reader = reader_.get();
-    seamless::TensorSource source = [reader](const std::string& name,
-                                             seamless::Tensor* out,
-                                             std::string* err) {
-      const auto* info = reader->FindTensor(name);
-      if (info == nullptr) {
-        if (err != nullptr) *err = "missing tensor " + name;
-        return false;
-      }
-      return TensorToFloat(*info, out, err);
-    };
-    encoder_ =
-        seamless::SpeechEncoder::Load(source, ConfigFromGguf(*reader_), error);
-    if (!encoder_) return false;
-    load_ms_ = NowMs() - t0;
-    return true;
-  }
+  explicit SeamlessAsrRunner(std::unique_ptr<seamless::SeamlessModel> model)
+      : model_(std::move(model)) {}
 
   bool Transcribe(const gufo::ext::TranscriptionRequest& request,
                   const gufo::ext::CancellationCheck& is_cancelled,
@@ -316,76 +152,66 @@ public:
       if (error != nullptr) *error = "no audio supplied";
       return false;
     }
+
+    // Idioma de salida.
+    std::string wanted;
+    if (request.language && !request.language->empty()) {
+      wanted = *request.language;
+    } else if (const char* env = std::getenv("SEAMLESS_M4T_DEFAULT_LANGUAGE")) {
+      wanted = env;
+    } else {
+      wanted = "eng";
+    }
+    const std::string lang = model_->ResolveLanguage(wanted);
+    if (lang.empty()) {
+      result->invalid_request = true;
+      if (error != nullptr) *error = "unsupported language: " + wanted;
+      return false;
+    }
     if (is_cancelled && is_cancelled()) {
       if (error != nullptr) *error = "cancelled";
       return false;
     }
 
-    std::vector<float> features;
-    int frames = 0;
-    std::string fe_error;
-    const double t_fe = NowMs();
-    if (!seamless::ComputeFbank(pcm.data(), pcm.size(), &features, &frames,
-                                &fe_error)) {
-      result->invalid_audio = true;
-      if (error != nullptr) *error = fe_error;
-      return false;
-    }
-    const double fe_ms = NowMs() - t_fe;
-
-    const char* dump_dir = std::getenv("SEAMLESS_M4T_DUMP_DIR");
     seamless::DumpFn dump;
-    if (dump_dir != nullptr && *dump_dir != '\0') {
-      const std::string dir = dump_dir;
-      dump = [dir](const std::string& name, const float* data, int rows,
-                   int cols) {
-        std::FILE* f = std::fopen((dir + "/" + name + ".f32").c_str(), "wb");
+    if (const char* dir = std::getenv("SEAMLESS_M4T_DUMP_DIR");
+        dir != nullptr && *dir != '\0') {
+      const std::string d = dir;
+      dump = [d](const std::string& name, const float* data, int rows, int cols) {
+        std::FILE* f = std::fopen((d + "/" + name + ".f32").c_str(), "wb");
         if (f == nullptr) return;
-        std::fwrite(data, sizeof(float), static_cast<std::size_t>(rows) * cols,
-                    f);
+        std::fwrite(data, sizeof(float), static_cast<std::size_t>(rows) * cols, f);
         std::fclose(f);
       };
     }
 
-    std::vector<float> states;
-    int out_frames = 0;
-    std::string enc_error;
-    const double t_enc = NowMs();
-    if (!encoder_->Encode(features.data(), frames, &states, &out_frames, dump,
-                          &enc_error)) {
-      if (error != nullptr) *error = "speech encoder failed: " + enc_error;
+    seamless::TextResult text;
+    std::string run_error;
+    const int max_new = request.max_new_tokens > 0
+                            ? static_cast<int>(request.max_new_tokens)
+                            : 0;
+    if (!model_->TranslateSpeech(pcm.data(), pcm.size(), lang, max_new, &text,
+                                 &run_error, dump)) {
+      if (run_error.find("shorter") != std::string::npos ||
+          run_error.find("too short") != std::string::npos)
+        result->invalid_audio = true;
+      if (error != nullptr) *error = "seamless-m4t-v2: " + run_error;
       return false;
     }
-    const double enc_ms = NowMs() - t_enc;
-
-    double sum = 0.0, sq = 0.0;
-    for (float v : states) {
-      sum += v;
-      sq += static_cast<double>(v) * v;
-    }
-    const double count = static_cast<double>(states.size());
-    const double mean = sum / count;
-    const double stddev = std::sqrt(std::max(0.0, sq / count - mean * mean));
-
+    result->language = lang;
+    result->text = text.text;
+    result->decoded = text.text;
     result->audio_samples = pcm.size();
-    result->audio_tokens = static_cast<std::size_t>(out_frames);
-    result->timings.feature_extraction_ms = fe_ms;
-    result->timings.audio_encoder_ms = enc_ms;
+    result->audio_tokens = static_cast<std::size_t>(text.input_frames);
+    result->prompt_tokens = 2;
+    for (std::size_t i = 2; i < text.ids.size(); ++i)
+      result->generated_ids.push_back(static_cast<std::uint32_t>(text.ids[i]));
+    result->timings.feature_extraction_ms = text.features_ms;
+    result->timings.audio_encoder_ms = text.encode_ms;
+    result->timings.text_decoder_ms = text.decode_ms;
     result->timings.total_ms = NowMs() - t_start;
-
-    char stats[256];
-    std::snprintf(stats, sizeof stats,
-                  "speech encoder ok: %zu samples -> %d fbank frames -> %d "
-                  "states x %d (mean %.4f, std %.4f; features %.0f ms, "
-                  "encoder %.0f ms)",
-                  pcm.size(), frames, out_frames, encoder_->config().hidden,
-                  mean, stddev, fe_ms, enc_ms);
-    if (error != nullptr) {
-      *error = std::string("seamless-m4t-v2: ") + stats +
-               "; the text decoder is not implemented yet, so there is no "
-               "transcript";
-    }
-    return false;
+    if (request.on_text) request.on_text(result->text);
+    return true;
   }
 
   std::string ModelId() const override { return "seamless-m4t-v2"; }
@@ -393,24 +219,131 @@ public:
   std::uint32_t InputSampleRate() const override { return 16000; }
   std::string BackendName() const override { return "cpu"; }
 
-  const std::string& summary() const { return summary_; }
-  double load_ms() const { return load_ms_; }
-
 private:
-  std::unique_ptr<gufo::core::GgufReader> reader_;
-  std::unique_ptr<seamless::SpeechEncoder> encoder_;
-  std::string summary_;
-  double load_ms_ = 0.0;
+  std::unique_ptr<seamless::SeamlessModel> model_;
 };
 
 std::unique_ptr<gufo::ext::AsrRunner> Create(const std::string& model_root,
                                              std::size_t /*maximum_context*/,
                                              std::string* error) {
-  auto reader = OpenModel(model_root, error);
+  fs::path file;
+  auto reader = OpenModel(model_root, error, &file);
   if (!reader) return nullptr;
-  auto runner = std::make_unique<SeamlessAsrRunner>(std::move(reader));
-  if (!runner->Load(error)) return nullptr;
-  return runner;
+  reader.reset();
+  auto model = seamless::SeamlessModel::Open(file.string(), error);
+  if (!model) return nullptr;
+  return std::make_unique<SeamlessAsrRunner>(std::move(model));
+}
+
+
+// ---------------------------------------------------------------------------
+// Texto -> voz (TTS y traduccion de texto a voz)
+// ---------------------------------------------------------------------------
+// `language` de la peticion = idioma del texto de entrada (por defecto ingles).
+// `voice` = "<idioma de salida>[:<hablante 0-199>]", por ejemplo "spa" o
+// "fra:12"; "same" (o vacio) habla en el mismo idioma del texto.
+class SeamlessTtsRunner final : public gufo::ext::TtsRunner {
+public:
+  explicit SeamlessTtsRunner(std::unique_ptr<seamless::SeamlessModel> model)
+      : model_(std::move(model)) {}
+
+  bool Synthesize(const gufo::ext::SynthesisRequest& request,
+                  const gufo::ext::CancellationCheck& is_cancelled,
+                  gufo::ext::SynthesisResult* result,
+                  std::string* error) override {
+    const std::string src = model_->ResolveLanguage(request.language);
+    if (src.empty()) {
+      if (error != nullptr) *error = "unsupported language: " + request.language;
+      return false;
+    }
+    std::string tgt = src;
+    int speaker = 0;
+    std::string voice = request.speaker;
+    if (const auto colon = voice.find(':'); colon != std::string::npos) {
+      char* end = nullptr;
+      const std::string num = voice.substr(colon + 1);
+      const long v = std::strtol(num.c_str(), &end, 10);
+      if (num.empty() || *end != '\0' || v < 0 || v > 199) {
+        if (error != nullptr) *error = "speaker must be 0-199 in voice \"" + voice + "\"";
+        return false;
+      }
+      speaker = static_cast<int>(v);
+      voice.resize(colon);
+    }
+    if (!voice.empty() && voice != "same") {
+      tgt = model_->ResolveLanguage(voice);
+      if (tgt.empty()) {
+        if (error != nullptr) *error = "unknown voice \"" + voice + "\" (use a language code such as spa or fra:12, or \"same\")";
+        return false;
+      }
+    }
+    if (!model_->HasSpeechLanguage(tgt)) {
+      if (error != nullptr) *error = "language has no speech output: " + tgt;
+      return false;
+    }
+    if (request.text.empty()) {
+      if (error != nullptr) *error = "empty text";
+      return false;
+    }
+    if (is_cancelled && is_cancelled()) {
+      if (error != nullptr) *error = "cancelled";
+      return false;
+    }
+    const int max_new =
+        request.max_new_tokens > 0 && request.max_new_tokens < 256
+            ? static_cast<int>(request.max_new_tokens)
+            : 0;
+    seamless::SpeechResult out;
+    std::string run_error;
+    if (!model_->TextToSpeech(request.text, src, tgt, speaker, max_new, &out,
+                              &run_error)) {
+      if (error != nullptr) *error = "seamless-m4t-v2: " + run_error;
+      return false;
+    }
+    const std::size_t n = std::min(out.trimmed_samples, out.wav.size());
+    result->sample_rate = 16000;
+    result->samples.assign(out.wav.begin(), out.wav.begin() + n);
+    result->sample_count = n;
+    if (request.on_audio && !result->samples.empty())
+      request.on_audio(std::span<const float>(result->samples));
+    return true;
+  }
+
+  std::vector<std::string> Voices() const override {
+    std::vector<std::string> v{"same"};
+    for (const auto& name : model_->SpeechLanguages()) v.push_back(name);
+    return v;
+  }
+  gufo::ext::TtsVariant Variant() const override {
+    return gufo::ext::TtsVariant::kCustomVoice;
+  }
+  std::uint32_t SampleRate() const override { return 16000; }
+  gufo::ext::TtsConditioningCapabilities Conditioning() const override {
+    gufo::ext::TtsConditioningCapabilities c;
+    c.unconditioned = true;
+    c.require_voice = false;
+    c.default_voice = "same";
+    c.reference_audio = gufo::ext::TtsConditioningMode::kUnsupported;
+    c.reference_presets = false;
+    c.instructions = gufo::ext::TtsConditioningMode::kUnsupported;
+    return c;
+  }
+  std::string ModelId() const override { return "seamless-m4t-v2-tts"; }
+
+private:
+  std::unique_ptr<seamless::SeamlessModel> model_;
+};
+
+std::unique_ptr<gufo::ext::TtsRunner> CreateTts(const std::string& model_root,
+                                                std::size_t /*maximum_context*/,
+                                                std::string* error) {
+  fs::path file;
+  auto reader = OpenModel(model_root, error, &file);
+  if (!reader) return nullptr;
+  reader.reset();
+  auto model = seamless::SeamlessModel::Open(file.string(), error);
+  if (!model) return nullptr;
+  return std::make_unique<SeamlessTtsRunner>(std::move(model));
 }
 
 }  // namespace
@@ -427,5 +360,17 @@ void seamless_m4t_v2_provider_register(gufo::ext::Registry& registry) {
       .probe = &Probe,
       .resolve = &Resolve,
       .create = &Create,
+  });
+}
+
+// Entrada del proveedor de sintesis (texto -> voz, con traduccion opcional).
+void seamless_m4t_v2_tts_register(gufo::ext::Registry& registry) {
+  registry.AddProvider(
+      gufo::ext::generated::extension_seamless_m4t_v2::kProvider_seamless_m4t_v2_tts);
+  registry.AddTtsProvider({
+      .id = "seamless-m4t-v2-tts",
+      .probe = &Probe,
+      .resolve = &Resolve,
+      .create = &CreateTts,
   });
 }

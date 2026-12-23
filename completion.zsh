@@ -70,6 +70,8 @@ _strix_serve() {
     [[ -d $models ]] || models="$HOME/gufo/models"
   fi
   local -a cmds installed extra unidades perfiles
+  local -a modalidades=( asr tts embedding rerank image video decision
+                         audio-generation frame-postprocess object-generation )
   installed=( $models/*(N/:t) )
   installed=( ${installed:#(blobs|downloads|embeddinggemma*|qwen3-asr|qwen3-tts|qwen3-reranker*|qwen-image*|minimax-h3)} )
   [[ -f $dir/extra ]] && extra=( ${(f)"$(awk 'NF{print $1}' $dir/extra)"} )
@@ -112,13 +114,14 @@ _strix_serve() {
   case $words[2] in
     up)      compadd -- ${installed:|words}
              (( CURRENT == 3 )) && compadd -- all gufo halogen --halogen --gufo --npu --port \
-               --profile --halo-model --ctx -c --chat --no-chat --dry-run --force ;;
+               --profile --halo-model --ctx -c --chat --no-chat --dry-run --force \
+               --${^modalidades} ;;
     use)     (( CURRENT == 3 )) && compadd -- $installed ;;
-    add)     (( CURRENT == 3 )) && compadd -- asr tts $installed
-             (( CURRENT == 4 )) && [[ $words[3] == (asr|tts) ]] && compadd -- $models/*(N/:t) ;;
+    add)     (( CURRENT == 3 )) && compadd -- $modalidades $installed
+             (( CURRENT == 4 )) && (( $modalidades[(Ie)$words[3]] )) && compadd -- $models/*(N/:t) ;;
     rm)      (( CURRENT == 3 )) && compadd -- $installed ;;
-    remove)  (( CURRENT == 3 )) && compadd -- asr tts $extra
-             (( CURRENT == 4 )) && [[ $words[3] == (asr|tts) ]] && compadd -- $extra ;;
+    remove)  (( CURRENT == 3 )) && compadd -- $modalidades $extra
+             (( CURRENT == 4 )) && (( $modalidades[(Ie)$words[3]] )) && compadd -- $extra ;;
     install) (( CURRENT == 3 )) && compadd -- qwen27-q4 qwen27-q8 qwen4-35b-a3b-q4 qwen4-35b-a3b-q8 \
                inkling-2-mini flash-next-q4 deepseek41 ;;
     profile|profiles) (( CURRENT == 3 )) && compadd -- list add rm $perfiles ;;

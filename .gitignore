@@ -27,3 +27,8 @@ profiles
 # Depuracion de cosmocc
 *.elf
 *.com.dbg
+
+# Binarios compilados de las herramientas de las extensiones
+extensions/*/tools/seamless_cli
+extensions/*/tools/seamless_cli_gpu
+extensions/*/tools/seamless_server

@@ -491,6 +491,24 @@ Example with SeamlessM4T v2, which needs its extension from
 Copy the GGUF, do not symlink it: the container only sees the models folder. Keep
 one per folder.
 
+### Updating Gufo
+
+    strix-serve update                # download, rebuild and restart
+    strix-serve update --no-restart   # leave the restart for later
+
+Downloads the latest Gufo image, rebuilds the installed extensions (each one is
+built for a specific Gufo version) and restarts, one at a time, the instances that
+were running the previous one, the LLM included. If everything is current it
+touches nothing, and instances you had stopped stay stopped.
+
+Extensions are built in a copy: if one fails, nothing is restarted and the previous
+version is kept. If an instance that was working does not start on the new one, it
+goes back to the previous image and extensions. Extensions are rebuilt from the
+copy Gufo kept; if you change their code, install them again. The old image stays
+on disk (`podman image prune` deletes it).
+
+It does not update Halogen, whose version is pinned, or strix-serve itself.
+
 ### Metrics (tok/s)
 
     strix-serve metrics

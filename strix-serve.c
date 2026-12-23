@@ -2759,6 +2759,182 @@ static void cmd_add(int argc, char **argv) {
   free(u);
 }
 
+/* ---------------------------------------------------------------- update: gufo */
+
+void ss_rmtree(const char *path); /* definida con cmd_rm */
+
+static char *cmd_line(const char *cmd) { /* primera linea de la salida, o "" */
+  char buf[512];
+  FILE *f = popen(cmd, "r");
+  buf[0] = 0;
+  if (f) {
+    if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
+    pclose(f);
+  }
+  buf[strcspn(buf, "\r\n")] = 0;
+  return xstrdup(buf);
+}
+
+static char *gufo_image_id(void) {
+  return cmd_line(xasprintf(
+    "podman image inspect --format '{{.Id}}' '%s' 2>/dev/null", GUFO_IMG));
+}
+
+/* gufo extension <args> con la imagen actual y las extensiones de `dir` */
+static int extension_cmd(const char *dir, const char *args) {
+  return run("podman run --rm --userns=keep-id:uid=1000,gid=1000 "
+             "-e GUFO_EXTENSIONS_DIR=/extensions -v '%s:/extensions:z' "
+             "'%s' gufo extension %s", dir, GUFO_IMG, args);
+}
+
+/* ¿hay extensiones sin compilar para la imagen actual? */
+static int extensions_stale(const char *dir) {
+  return extension_cmd(dir, "list 2>/dev/null | grep -q 'needs update'") == 0;
+}
+
+typedef struct {
+  char *unit;
+  int port;
+  int up;        /* respondia antes de actualizar */
+  int touched;   /* ya reiniciada con la imagen nueva */
+} UpdInst;
+
+static int restart_wait(const UpdInst *x) {
+  char url[64];
+  time_t start = time(NULL);
+  snprintf(url, sizeof url, "http://127.0.0.1:%d/ready", x->port);
+  run("systemctl --user reset-failed %s >/dev/null 2>&1 || true", x->unit);
+  if (run("systemctl --user restart %s", x->unit)) return 0;
+  while (time(NULL) - start < 600) {
+    char *r;
+    int loops;
+    if (wait_url(url, 3)) return 1;
+    /* systemd la relanza sin fin: a la tercera caida no va a arrancar */
+    r = cmd_line(xasprintf("systemctl --user show -p NRestarts --value %s", x->unit));
+    loops = atoi(r);
+    free(r);
+    if (loops >= 3) return 0;
+  }
+  return 0;
+}
+
+/* strix-serve update: imagen de Gufo nueva, extensiones recompiladas para ella
+ * e instancias reiniciadas. Las extensiones se compilan en una copia, asi que
+ * hasta que todo compila no cambia nada; si algo falla se vuelve a la imagen y
+ * las extensiones anteriores. */
+static void cmd_update(int argc, char **argv) {
+  int restart = 1, i, n = 0, cnt = 0, stale, failed = 0, pending = 0;
+  char *before, *now, *back = NULL, *json;
+  char *staged = xasprintf("%s.new", EXTDIR), *old = xasprintf("%s.old", EXTDIR);
+  UpdInst *u;
+  Inst *x;
+  for (i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--no-restart")) restart = 0;
+    else die("opcion desconocida: %s\nuso: strix-serve update [--no-restart]", argv[i]);
+  }
+  /* un update cortado entre los dos rename dejaria solo la copia anterior */
+  if (is_dir(old)) {
+    json = xasprintf("%s/installed.json", EXTDIR);
+    if (!file_exists(json)) {
+      rmdir(EXTDIR);
+      if (rename(old, EXTDIR)) die("no puedo recuperar %s desde %s", EXTDIR, old);
+    } else ss_rmtree(old);
+    free(json);
+  }
+  if (is_dir(staged)) ss_rmtree(staged);
+
+  before = gufo_image_id();
+  if (run("podman pull '%s'", GUFO_IMG)) die("no pude descargar %s", GUFO_IMG);
+  now = gufo_image_id();
+  if (!*now) die("no encuentro la imagen %s", GUFO_IMG);
+
+  /* instancias en marcha (o fallando) y la imagen con la que corren */
+  x = read_extras(&cnt);
+  u = calloc((size_t)cnt + 1, sizeof *u);
+  if (!u) die("memoria agotada");
+  for (i = -1; i < cnt && !engine_is_halogen(); i++) {
+    char *unit = i < 0 ? xstrdup("stack-gufo") : slug(x[i].id, x[i].mod);
+    char *st = cmd_line(xasprintf("systemctl --user is-active %s 2>/dev/null", unit));
+    char *img = cmd_line(xasprintf(
+      "podman inspect --type container --format '{{.Image}}' %s 2>/dev/null", unit));
+    int up = !strcmp(st, "active");
+    if (up && *img && strcmp(img, now) && !back) back = xstrdup(img);
+    /* parada a proposito, o ya con esta imagen: no hay que tocarla */
+    if (!*st || !strcmp(st, "inactive") || (up && !strcmp(img, now))) {
+      free(unit);
+    } else {
+      u[n].unit = unit;
+      u[n].port = bind_port() + i + 1;
+      u[n++].up = up;
+    }
+    free(st);
+    free(img);
+  }
+  free_extras(x, cnt);
+  if (!back && *before && strcmp(before, now)) back = xstrdup(before);
+
+  json = xasprintf("%s/installed.json", EXTDIR);
+  stale = file_exists(json) && extensions_stale(EXTDIR);
+  free(json);
+  if (!stale && !n) {
+    printf(strcmp(before, now) ? "Gufo actualizado; no habia nada que reiniciar.\n"
+                               : "Gufo ya esta al dia.\n");
+    return;
+  }
+
+  if (stale) {
+    printf("Recompilando las extensiones para esta version de Gufo...\n");
+    fflush(stdout);
+    if (run("cp -a '%s' '%s'", EXTDIR, staged) ||
+        extension_cmd(staged, "update") || extensions_stale(staged)) {
+      ss_rmtree(staged);
+      if (back) run("podman tag %s '%s'", back, GUFO_IMG);
+      die("las extensiones no compilan con la version nueva; %s.\n"
+          "Las instancias en marcha no se han tocado.",
+          back ? "vuelvo a dejar la anterior"
+               : "no tengo una anterior a la que volver");
+    }
+    if (rename(EXTDIR, old) || rename(staged, EXTDIR))
+      die("no puedo reemplazar %s (la copia anterior esta en %s)", EXTDIR, old);
+  }
+
+  if (!restart) {
+    ss_rmtree(old);
+    printf("Gufo listo. Se usara al reiniciar cada instancia:\n");
+    for (i = 0; i < n; i++) printf("  systemctl --user restart %s\n", u[i].unit);
+    return;
+  }
+  for (i = 0; i < n && !failed; i++) {
+    printf("Reiniciando %s...\n", u[i].unit);
+    fflush(stdout);
+    u[i].touched = 1;
+    if (restart_wait(&u[i])) continue;
+    /* si ya fallaba antes, la culpa no es de la version nueva */
+    if (u[i].up && back) failed = 1;
+    else {
+      fprintf(stderr, "%s no arranca: journalctl --user -u %s\n", u[i].unit, u[i].unit);
+      pending = 1;
+    }
+  }
+  if (failed) {
+    fprintf(stderr, "%s no arranca con la version nueva; vuelvo a la anterior. "
+                    "Detalle: journalctl --user -u %s\n", u[i - 1].unit, u[i - 1].unit);
+    if (run("podman tag %s '%s'", back, GUFO_IMG))
+      die("no pude recuperar la imagen anterior (%s)", back);
+    if (stale && (rename(EXTDIR, staged) || rename(old, EXTDIR)))
+      die("no pude recuperar las extensiones; estan en %s", old);
+    if (stale) ss_rmtree(staged);
+    for (i = 0; i < n; i++)
+      if (u[i].touched && !restart_wait(&u[i]))
+        fprintf(stderr, "%s tampoco arranca con la anterior\n", u[i].unit);
+    exit(1);
+  }
+  if (is_dir(old)) ss_rmtree(old);
+  if (pending) exit(1);
+  printf("Gufo actualizado.\n");
+  list_running();
+}
+
 static void cmd_remove(int argc, char **argv) {
   const char *m, *mod = take_modality(&argc, &argv);
   int n = 0, i, hits = 0;
@@ -3800,6 +3976,9 @@ static void usage(void) {
 "                                detener una instancia adicional\n"
 "strix-serve ps                  modelos elegidos y su estado\n"
 "strix-serve metrics             tok/s, KV y drafter por instancia\n"
+"strix-serve update              descargar la ultima version de Gufo, recompilar las\n"
+"                                extensiones y reiniciar sus instancias\n"
+"                                (--no-restart: dejar el reinicio para luego)\n"
 "strix-serve gufo <comando>      cualquier comando de gufo con GPU\n"
 "#                                 (bench, eval, diagnose, chat, prompt,\n"
 "#                                 transcribe, speak, decide, video,\n"
@@ -3874,6 +4053,7 @@ int main(int argc, char **argv) {
   else if (!strcmp(cmd, "status")) cmd_status();
   else if (!strcmp(cmd, "ps")) list_running();
   else if (!strcmp(cmd, "metrics")) cmd_metrics();
+  else if (!strcmp(cmd, "update")) cmd_update(argc - 2, argv + 2);
   else if (!strcmp(cmd, "doctor")) cmd_doctor(argc - 2, argv + 2);
   else if (!strcmp(cmd, "component") || !strcmp(cmd, "components"))
     cmd_component(argc - 2, argv + 2);

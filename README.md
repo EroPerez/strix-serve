@@ -513,6 +513,24 @@ Ejemplo con SeamlessM4T v2, que necesita su extensión de
 Copia el GGUF, no lo enlaces: el contenedor solo ve la carpeta de modelos. Deja
 uno solo por carpeta.
 
+### Actualizar Gufo
+
+    strix-serve update                # descarga, recompila y reinicia
+    strix-serve update --no-restart   # deja el reinicio para cuando quieras
+
+Descarga la última imagen de Gufo, recompila las extensiones instaladas (cada una
+se compila para una versión concreta de Gufo) y reinicia, de una en una, las
+instancias que corrían con la anterior, incluido el LLM. Si ya está todo al día
+no toca nada, y las instancias que tenías paradas siguen paradas.
+
+Las extensiones se compilan en una copia: si alguna falla, no se reinicia nada y
+se conserva la versión anterior. Si una instancia que funcionaba no arranca con
+la nueva, vuelve a la imagen y a las extensiones de antes. Las extensiones se
+recompilan desde la copia que guardó Gufo; si cambias su código, instálala otra
+vez. La imagen antigua queda en el disco (`podman image prune` la borra).
+
+No actualiza Halogen, que lleva la versión fijada, ni el propio strix-serve.
+
 ### Métricas (tok/s)
 
     strix-serve metrics

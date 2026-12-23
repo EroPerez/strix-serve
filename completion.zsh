@@ -69,10 +69,12 @@ _strix_serve() {
     models="$root/engines/gufo/models"
     [[ -d $models ]] || models="$HOME/gufo/models"
   fi
-  local -a cmds installed extra perfiles
+  local -a cmds installed extra unidades perfiles
   installed=( $models/*(N/:t) )
   installed=( ${installed:#(blobs|downloads|embeddinggemma*|qwen3-asr|qwen3-tts|qwen3-reranker*|qwen-image*|minimax-h3)} )
   [[ -f $dir/extra ]] && extra=( ${(f)"$(awk 'NF{print $1}' $dir/extra)"} )
+  # unidades: <id> para los LLM, <id>-asr o <id>-tts para la voz
+  [[ -f $dir/extra ]] && unidades=( ${(f)"$(awk 'NF{print $1 (NF>2 && $3!="llm" ? "-" $3 : "")}' $dir/extra)"} )
   [[ -f $dir/profiles ]] && perfiles=( ${(f)"$(awk 'NF{print $1}' $dir/profiles)"} )
 
   if (( CURRENT == 2 )); then
@@ -111,9 +113,12 @@ _strix_serve() {
     up)      compadd -- ${installed:|words}
              (( CURRENT == 3 )) && compadd -- all gufo halogen --halogen --gufo --npu --port \
                --profile --halo-model --ctx -c --chat --no-chat --dry-run --force ;;
-    use|add) (( CURRENT == 3 )) && compadd -- $installed ;;
+    use)     (( CURRENT == 3 )) && compadd -- $installed ;;
+    add)     (( CURRENT == 3 )) && compadd -- asr tts $installed
+             (( CURRENT == 4 )) && [[ $words[3] == (asr|tts) ]] && compadd -- $models/*(N/:t) ;;
     rm)      (( CURRENT == 3 )) && compadd -- $installed ;;
-    remove)  (( CURRENT == 3 )) && compadd -- $extra ;;
+    remove)  (( CURRENT == 3 )) && compadd -- asr tts $extra
+             (( CURRENT == 4 )) && [[ $words[3] == (asr|tts) ]] && compadd -- $extra ;;
     install) (( CURRENT == 3 )) && compadd -- qwen27-q4 qwen27-q8 qwen4-35b-a3b-q4 qwen4-35b-a3b-q8 \
                inkling-2-mini flash-next-q4 deepseek41 ;;
     profile|profiles) (( CURRENT == 3 )) && compadd -- list add rm $perfiles ;;
@@ -122,7 +127,7 @@ _strix_serve() {
     autostart) (( CURRENT == 3 )) && compadd -- on off ;;
     chat)    (( CURRENT == 3 )) && compadd -- on off ;;
     lan)     (( CURRENT == 3 )) && compadd -- on off ;;
-    logs)    (( CURRENT == 3 )) && compadd -- gufo halogen litellm webui db tunnel gufo-${^extra//[^A-Za-z0-9]/-} ;;
+    logs)    (( CURRENT == 3 )) && compadd -- gufo halogen litellm webui db tunnel gufo-${^unidades//[^A-Za-z0-9]/-} ;;
     models)  compadd -- --registry ;;
     gufo)    compadd -- serve prompt chat bench eval video transcribe speak \
                 decide diagnose extension model help ;;

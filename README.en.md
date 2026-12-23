@@ -116,8 +116,8 @@ The stack assigns them; you do not have to say anything:
 
 Example: `strix-serve up qwen27-q4 qwen4-35b-a3b-q4` leaves Qwen3.8 on 8080 and
 Qwen4 on 8081. When you remove an instance, the following ones move down a port.
-It does not check whether another program holds the port (`strix-serve doctor`
-does). `strix-serve ps` shows the current assignment.
+It does not check whether another program holds the port, except in `add`, which
+refuses before touching anything (`strix-serve doctor` checks the main one). `strix-serve ps` shows the current assignment.
 
 Through LiteLLM (4000) the port does not matter: you ask for the model by name
 (`gufo/<id>`, or whatever Halogen reports).
@@ -342,9 +342,10 @@ because the server downloads the weights on the first `up`.
 In LiteLLM and in the chat, every Gufo model is called `gufo/<id>`, for example
 `gufo/qwen27-q4`; `up` registers them and confirms it. The chat connects to
 LiteLLM by itself. The shortcut to the main model (port 8080) also accepts
-`local`, which is what OpenCode uses. The stack serves **text models** only:
-voice, image, embeddings and reranking appear in the list but do not work with
-`use` or `add`.
+`local`, which is what OpenCode uses. `use` and `add <id>` are for
+**text models**; speech ones go through `add asr|tts` (see
+[Speech next to the LLM](#speech-next-to-the-llm-asr-and-tts)). Image, embedding
+and reranking models show up in the list but do not work with `use` or `add`.
 
 Guidance for 96 GB of GPU memory:
 
@@ -423,6 +424,43 @@ Sampling recommended by the model author: with thinking (`reasoning_effort`
     strix-serve add <id> [context]   # another Gufo instance with that model
     strix-serve remove <id>          # stop it
     strix-serve ps                   # picked models, status, context and port
+
+### Speech next to the LLM (ASR and TTS)
+
+    strix-serve add asr <id> [context]   # speech to text: gufo serve asr
+    strix-serve add tts <id> [context]   # text to speech: gufo serve tts
+    strix-serve add asr <id> --dry-run   # print the unit, touch nothing
+    strix-serve remove asr <id>          # stop only that one
+
+The same model can run as `asr` and `tts` at once (and as an LLM): each instance
+has its own unit (`stack-gufo-<id>-asr`), port and API name (`gufo/<id>-asr`,
+`gufo/<id>-tts`).
+
+- Ports follow the order, like any extra (8081, 8082…); if the port is taken,
+  `add` says so and changes nothing.
+- Without a context, Gufo's own speech default applies (1024 for ASR, 4096 for
+  TTS), not the LLM one. They get no drafter and no `--cache-ram-bytes`, and do
+  not count when the cache is split: adding speech neither changes nor restarts
+  the main LLM.
+- `down` stops them, `up gufo` brings them back, and `up <model>` or switching to
+  Halogen drops them, like any other extra.
+- `up` also takes the modality as a suffix: `strix-serve up <llm> <id>:asr <id>:tts`.
+
+Through LiteLLM (4000) you must send `model` (`gufo/<id>-asr` on
+`/v1/audio/transcriptions`, `gufo/<id>-tts` on `/v1/audio/speech`): it decides
+which instance answers.
+
+Example with SeamlessM4T v2, which needs its extension from
+[gufo-extensions](https://github.com/EroPerez/gufo-extensions):
+
+    strix-serve gufo extension install <gufo-extensions>/extensions/seamless_m4t_v2 --yes
+    mkdir -p ~/.strix-serve/engines/gufo/models/seamless-m4t-v2
+    cp --reflink=auto seamless-m4t-v2-large-f16.gguf ~/.strix-serve/engines/gufo/models/seamless-m4t-v2/
+    strix-serve add asr seamless-m4t-v2
+    strix-serve add tts seamless-m4t-v2
+
+Copy the GGUF, do not symlink it: the container only sees the models folder. Keep
+one per folder.
 
 ### Metrics (tok/s)
 
@@ -720,7 +758,7 @@ with `--dry-run`.
 | `tools/ttm-config` | configures the TTM/GTT limit (`status`, `set <GiB>`, `clear`, `--dry-run`) and persists it in the boot entries (see [GPU memory](#gpu-memory-ttmgtt)) |
 | `completion.zsh` | zsh completion (gufo-stack and strix-serve) |
 | `~/.strix-serve/bin/` | the installed binary and the completion |
-| `~/.strix-serve/state/` | state and secrets: `.env`, `litellm.yaml`, `db.env`, `litellm.env`, `webui.env`, `model`, `extra`, `contexts`, `chat`, `lan`, `autostart`, `engine`, `port`, `npu`, `served`, `halo-model`, `components`, `profiles` |
+| `~/.strix-serve/state/` | state and secrets: `.env`, `litellm.yaml`, `db.env`, `litellm.env`, `webui.env`, `model`, `modality`, `extra`, `contexts`, `chat`, `lan`, `autostart`, `engine`, `port`, `npu`, `served`, `halo-model`, `components`, `profiles` |
 | `~/.strix-serve/engines/gufo/` | `models/` (the GGUF files) and `config` (its configuration) |
 | `~/.strix-serve/engines/halogen/` | `models/` (the `.hgn` files) and `config` |
 | `~/.config/containers/systemd/stack*` | generated services |

@@ -115,8 +115,8 @@ Los asigna el stack, no hay que indicarlos:
 
 Ejemplo: `strix-serve up qwen27-q4 qwen4-35b-a3b-q4` deja Qwen3.8 en 8080 y
 Qwen4 en 8081. Al quitar una instancia, las siguientes bajan de puerto. No se
-comprueba si el puerto está ocupado por otro programa (`strix-serve doctor` sí
-lo mira). `strix-serve ps` muestra la asignación actual.
+comprueba si el puerto está ocupado por otro programa, salvo en `add`, que se
+niega antes de tocar nada (`strix-serve doctor` mira el principal). `strix-serve ps` muestra la asignación actual.
 
 A través de LiteLLM (4000) no importa el puerto: se pide el modelo por nombre
 (`gufo/<id>` o el que reporte Halogen).
@@ -354,9 +354,10 @@ registra, porque los pesos los descarga el servidor en el primer `up`.
 En LiteLLM y en el chat cada modelo de Gufo se llama `gufo/<id>`, por ejemplo
 `gufo/qwen27-q4`; `up` los registra y lo confirma. El chat se conecta solo a
 LiteLLM. El acceso directo al modelo principal (puerto 8080) también acepta
-`local`, que es lo que usa OpenCode. El stack solo sirve **modelos de texto**:
-voz, imagen, embeddings y reranking aparecen en la lista pero no funcionan con
-`use` ni con `add`.
+`local`, que es lo que usa OpenCode. `use` y `add <id>` son para **modelos de
+texto**; los de voz se añaden con `add asr|tts` (ver
+[Voz a la vez que el LLM](#voz-a-la-vez-que-el-llm-asr-y-tts)). Imagen, embeddings
+y reranking aparecen en la lista pero no funcionan con `use` ni con `add`.
 
 Orientación para 96 GB de memoria de GPU:
 
@@ -434,6 +435,53 @@ Sampling recomendado por el autor del modelo: con thinking (`reasoning_effort`
     strix-serve add <id> [contexto]   # otra instancia de Gufo con ese modelo
     strix-serve remove <id>           # detenerla
     strix-serve ps                    # modelos elegidos, estado, contexto y puerto
+
+### Voz a la vez que el LLM (ASR y TTS)
+
+    strix-serve add asr <id> [contexto]   # voz a texto: gufo serve asr
+    strix-serve add tts <id> [contexto]   # texto a voz: gufo serve tts
+    strix-serve add asr <id> --dry-run    # imprime la unidad y no toca nada
+    strix-serve remove asr <id>           # detener solo esa
+
+El mismo modelo puede estar como `asr` y como `tts` a la vez (y como LLM): cada
+instancia tiene su unidad, su puerto y su nombre.
+
+| | LLM | ASR | TTS |
+|---|---|---|---|
+| Unidad y contenedor | `stack-gufo-<id>` | `stack-gufo-<id>-asr` | `stack-gufo-<id>-tts` |
+| Nombre en la API | `gufo/<id>` | `gufo/<id>-asr` | `gufo/<id>-tts` |
+| Registros | `logs gufo-<id>` | `logs gufo-<id>-asr` | `logs gufo-<id>-tts` |
+
+- El puerto sale del orden, como en las demás (8081, 8082…); si está ocupado,
+  `add` lo dice y no cambia nada.
+- Sin contexto se usa el de Gufo para voz (1024 en ASR, 4096 en TTS), no el del
+  LLM. Tampoco llevan drafter ni `--cache-ram-bytes`, y no cuentan para repartir
+  la caché: añadir voz no cambia ni reinicia el LLM principal.
+- `down` las para, `up gufo` las recupera, y `up <modelo>` o pasar a Halogen las
+  descartan, igual que al resto de instancias adicionales.
+- `up` también acepta la modalidad como sufijo: `strix-serve up <llm> <id>:asr <id>:tts`.
+
+A través de LiteLLM (4000) hay que indicar `model`, que es lo que decide la instancia:
+
+    curl -H "Authorization: Bearer $CLAVE" -F file=@audio.wav -F language=es \
+      -F model=gufo/<id>-asr http://127.0.0.1:4000/v1/audio/transcriptions
+    curl -H "Authorization: Bearer $CLAVE" -H 'Content-Type: application/json' \
+      -d '{"model":"gufo/<id>-tts","input":"Hola","voice":"spa","response_format":"wav"}' \
+      http://127.0.0.1:4000/v1/audio/speech -o voz.wav
+
+(`voice` depende del modelo; `spa` es de SeamlessM4T v2.)
+
+Ejemplo con SeamlessM4T v2, que necesita su extensión de
+[gufo-extensions](https://github.com/EroPerez/gufo-extensions):
+
+    strix-serve gufo extension install <gufo-extensions>/extensions/seamless_m4t_v2 --yes
+    mkdir -p ~/.strix-serve/engines/gufo/models/seamless-m4t-v2
+    cp --reflink=auto seamless-m4t-v2-large-f16.gguf ~/.strix-serve/engines/gufo/models/seamless-m4t-v2/
+    strix-serve add asr seamless-m4t-v2
+    strix-serve add tts seamless-m4t-v2
+
+Copia el GGUF, no lo enlaces: el contenedor solo ve la carpeta de modelos. Deja
+uno solo por carpeta.
 
 ### Métricas (tok/s)
 
@@ -655,7 +703,7 @@ saliendo porque su umbral es 120,43 GiB.
 
     strix-serve logs                # el motor (gufo o halogen)
     strix-serve logs gufo           # también: litellm, webui, db, tunnel
-    strix-serve logs gufo-qwen27-q4 # una instancia adicional
+    strix-serve logs gufo-qwen27-q4 # una instancia adicional (de voz: gufo-<id>-asr)
     strix-serve logs halogen        # diario del servicio (sigue aunque el contenedor muera)
 
 - *Puerto 8080 ocupado:* no ejecutes a mano `podman run … gufo serve` con el stack arrancado.
@@ -740,7 +788,7 @@ probado con `--dry-run`.
 | `tools/ttm-config` | configura el límite TTM/GTT (`status`, `set <GiB>`, `clear`, `--dry-run`) y lo persiste en las entradas de arranque (ver [Memoria de la GPU](#memoria-de-la-gpu-ttmgtt)) |
 | `completion.zsh` | autocompletado de zsh (gufo-stack y strix-serve) |
 | `~/.strix-serve/bin/` | el binario instalado y el autocompletado |
-| `~/.strix-serve/state/` | estado y secretos: `.env`, `litellm.yaml`, `db.env`, `litellm.env`, `webui.env`, `model`, `extra`, `contexts`, `chat`, `lan`, `autostart`, `engine`, `port`, `npu`, `served`, `halo-model`, `components`, `profiles` |
+| `~/.strix-serve/state/` | estado y secretos: `.env`, `litellm.yaml`, `db.env`, `litellm.env`, `webui.env`, `model`, `modality`, `extra`, `contexts`, `chat`, `lan`, `autostart`, `engine`, `port`, `npu`, `served`, `halo-model`, `components`, `profiles` |
 | `~/.strix-serve/engines/gufo/` | `models/` (los GGUF) y `config` (su configuración) |
 | `~/.strix-serve/engines/halogen/` | `models/` (los `.hgn`) y `config` |
 | `~/.config/containers/systemd/stack*` | servicios generados |

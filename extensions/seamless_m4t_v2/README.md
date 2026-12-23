@@ -25,7 +25,7 @@ encoder/decoder, T2U and vocoder. On AMD GPUs it is accelerated with HIP.
 | HiFi-GAN unit vocoder (CodeHiFiGAN) | done; waveform relative RMS error < 2e-5 |
 | GPU (HIP): resident speech encoder (fp16 GEMM), resident text decoder, vocoder, attention | done, see Benchmarks |
 | Beam search (`SEAMLESS_M4T_NUM_BEAMS`), same algorithm as transformers 5.x | done; verified against `num_beams=5` |
-| Long-audio chunking for speech to text (`SEAMLESS_M4T_CHUNK_SECONDS`, default 8 s) | done; own design, tuned on one Earnings-21 call (see Benchmarks) |
+| Long-audio chunking for speech to text (`SEAMLESS_M4T_CHUNK_SECONDS`, default 8 s) | done; own design, tuned on three Earnings-21 calls (see Benchmarks) |
 | Host memory: F16 and Q8_0 weights stay memory-mapped (no fp32 expansion) when a GPU is used | done; RSS 13.5 GB → ~0.6 GB at load (F16), ~2.3 GB peak with Q8_0 |
 | Beam search batched on the GPU (all beams in one pass over the weights, log-softmax and top-K on the device) | done; same tokens as HF |
 | T2U encoder, T2U decoder and the text-decoder pass that feeds it on the GPU | done; units identical |
@@ -253,19 +253,42 @@ public `Revai/earnings21` dataset (CC-BY-SA 4.0): file `4386541`, 18.3 min, 16 k
 Greedy, F16 GGUF, GPU, English audio with `language=eng`. WER is a plain word-level
 edit distance after lower-casing and stripping punctuation, with no number or
 spelling normalization (so digits vs. words and "okay"/"ok" count as errors); it is a
-relative figure for comparing chunk sizes, not a benchmark number.
+relative figure for comparing chunk sizes, not a benchmark number. A second, normalized
+WER (spelled-out numbers folded to digits, `%`/`$` expanded, hyphens split, fillers
+`uh`/`um` dropped, common British spellings unified; 2736 reference words after
+normalization) is given in the last column.
 
-| Chunk | Words out | WER | Time (encoder + decoder) |
-|---|---|---|---|
-| 4 s | 2989 | 26.3 % | 22.3 s + 59.9 s |
-| 6 s | 2910 | 21.3 % | 19.5 s + 54.9 s |
-| **8 s (default)** | 2856 | **18.1 %** | 18.6 s + 51.0 s |
-| 10 s | 2821 | 18.9 % | 18.9 s + 49.2 s |
-| 12 s | 2745 | 22.8 % | 18.7 s + 46.7 s |
-| 20 s | 2382 | 31.7 % | 18.4 s + 40.2 s |
-| 30 s | 1955 | 47.2 % | 20.0 s + 32.7 s |
-| 8 s, 5 beams | 2882 | 17.7 % | 18.9 s + 102.5 s |
-| 10 s, 5 beams | 2823 | 17.7 % | 18.9 s + 95.4 s |
+| Chunk | Words out | WER | Normalized WER | Time (encoder + decoder) |
+|---|---|---|---|---|
+| 4 s | 2989 | 26.3 % | 23.8 % | 22.3 s + 59.9 s |
+| 6 s | 2910 | 21.3 % | 17.9 % | 19.5 s + 54.9 s |
+| **8 s (default)** | 2856 | **18.1 %** | **14.6 %** | 18.6 s + 51.0 s |
+| 10 s | 2821 | 18.9 % | 15.1 % | 18.9 s + 49.2 s |
+| 12 s | 2745 | 22.8 % | not run | 18.7 s + 46.7 s |
+| 20 s | 2382 | 31.7 % | 30.4 % | 18.4 s + 40.2 s |
+| 30 s | 1955 | 47.2 % | 44.6 % | 20.0 s + 32.7 s |
+| 8 s, 5 beams | 2882 | 17.7 % | not run | 18.9 s + 102.5 s |
+| 10 s, 5 beams | 2823 | 17.7 % | not run | 18.9 s + 95.4 s |
+
+**Two more calls (same dataset, `4387332` 21.8 min and `4392809` 24.0 min, 4025 and 4068
+reference words).** Normalized WER (improved normalizer: also expands contractions and
+folds ordinals; call 1 re-scored with it) per chunk length, greedy, F16, GPU:
+
+| Chunk | Call 1 (`4386541`) | Call 2 (`4387332`) | Call 3 (`4392809`) | Mean |
+|---|---|---|---|---|
+| 4 s | 24.2 % | 35.2 % | 34.3 % | 31.2 % |
+| 5 s | not run | 27.5 % | 29.7 % | n/a |
+| 6 s | 18.0 % | 28.1 % | 26.2 % | 24.1 % |
+| **8 s (default)** | **14.3 %** | 30.5 % | 28.2 % | 24.3 % |
+| 10 s | 14.6 % | 40.5 % | 36.2 % | 30.4 % |
+| 12 s | not run | 46.4 % | 40.3 % | n/a |
+
+The two new calls are much harder (absolute WER 26-30 % at best: noisy lines, `[inaudible]`
+segments in the reference, and some hallucinated sentences on short or silent chunks), and
+they prefer 5-6 s, while call 1 prefers 8-10 s. Chunks of 10 s or more are clearly worse
+on the two noisy calls. The mean over the three calls puts 6 s and 8 s within 0.2 points of
+each other, so 8 s stays as the default (best on the cleanest call, no significant loss on
+the others); `SEAMLESS_M4T_CHUNK_SECONDS=6` is a reasonable choice for noisy telephone audio.
 
 Long chunks lose words (the model is trained on sentence-sized inputs and summarizes
 or stops early: 30 s chunks drop 30 % of the words), very short ones cut words in half
@@ -318,7 +341,7 @@ beam bookkeeping.
 * Beam search was verified on 11 cases (4 of which differ from greedy output in HF) with
   transformers 5.27.1; other versions changed this algorithm before, so a transformers
   upgrade may require regenerating the data.
-* Chunking has no reference implementation; it was evaluated by WER on one 18 min recording (see Benchmarks) and qualitatively on a 41 s concatenation.
+* Chunking has no reference implementation; it was evaluated by WER on three 18-24 min recordings (see Benchmarks) and qualitatively on a 41 s concatenation.
 * Single clip per speech case; no WER/BLEU evaluation, only exact agreement with the
   reference implementation on the listed cases.
 * Benchmarks are single runs on one machine. No end-to-end CPU-only HTTP ASR run was
@@ -360,8 +383,9 @@ compiled in; otherwise `src/gpu_stub.cpp` is used and everything runs on the CPU
    of ~1.6 s of encoder time, so the upper bound is well under 0.5 s; packed fp16 dot
    products would need a numerical study against the fp32 reference (matrix-core tiles
    would be the real fix). Deliberately not done.
-2. Normalized WER (numbers, spellings) and more recordings to confirm the chunk length;
-   the current figure comes from one call.
+2. Chunk length is audio dependent (8-10 s on a clean call, 5-6 s on two noisy ones);
+   a silence/VAD-driven cut or an adaptive length would be the next step, three calls
+   from one dataset are not enough to pick a better single constant.
 3. Per-request beam count through Gufo: not possible today, its API has no
    extension-specific options. Beams are set with `SEAMLESS_M4T_NUM_BEAMS` or, in
    `seamless_server`, with `beams=`.

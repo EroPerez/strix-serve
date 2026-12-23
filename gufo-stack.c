@@ -30,6 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 
+static const char *EXTDIR; /* extensiones de gufo instaladas */
 static const char *HERE, *ENV_FILE, *STATE, *MODELS, *UNITS, *EXTRA, *CTXFILE,
                  *CHATFILE, *LANFILE;
 static const char *GUFO_IMG = "ghcr.io/gufo-org/toolboxes/gufo-runtime:latest";
@@ -493,8 +494,9 @@ static int gufo_cli(int argc, char **argv) { /* podman run ... gufo <args> */
   int i, rc;
   buf_init(&b);
   buf_add(&b, "podman run --rm %s--userns=keep-id:uid=1000,gid=1000 "
-              "-e GUFO_MODELS_DIR=/models -v '%s:/models:z' '%s' gufo",
-          isatty(1) ? "-t " : "", MODELS, GUFO_IMG);
+              "-e GUFO_MODELS_DIR=/models -e GUFO_EXTENSIONS_DIR=/extensions "
+              "-v '%s:/models:z' -v '%s:/extensions:z' '%s' gufo",
+          isatty(1) ? "-t " : "", MODELS, EXTDIR, GUFO_IMG);
   for (i = 0; i < argc; i++)
     buf_add(&b, " '%s'", argv[i]);
   rc = run("%s", b.s);
@@ -524,8 +526,23 @@ static void cmd_gufo(int argc, char **argv) {
   buf_add(&b, "podman run --rm -i %s--device /dev/kfd --device /dev/dri "
               "--group-add keep-groups --ulimit memlock=-1:-1 "
               "--userns=keep-id:uid=1000,gid=1000 "
-              "-e GUFO_MODELS_DIR=/models -v '%s:/models:z' '%s' gufo",
-          isatty(1) ? "-t " : "", MODELS, GUFO_IMG);
+              "-e GUFO_MODELS_DIR=/models -e GUFO_EXTENSIONS_DIR=/extensions "
+              "-v '%s:/models:z' -v '%s:/extensions:z'",
+          isatty(1) ? "-t " : "", MODELS, EXTDIR);
+  /* `extension install <carpeta>`: la carpeta local se monta dentro del
+   * contenedor y se pasa la ruta de dentro (el contenedor no ve el host). */
+  if (argc >= 3 && !strcmp(argv[0], "extension") && !strcmp(argv[1], "install")) {
+    char *real = realpath(argv[2], NULL);
+    struct stat st;
+    if (real && !stat(real, &st) && S_ISDIR(st.st_mode)) {
+      const char *base = strrchr(real, '/');
+      base = base ? base + 1 : real;
+      buf_add(&b, " -v '%s:/ext-src/%s:z'", real, base);
+      argv[2] = xasprintf("/ext-src/%s", base);
+    }
+    free(real);
+  }
+  buf_add(&b, " '%s' gufo", GUFO_IMG);
   for (i = 0; i < argc; i++)
     buf_add(&b, " '%s'", argv[i]);
   rc = run("%s", b.s);
@@ -751,13 +768,15 @@ static void gufo_unit(const char *m, const char *unit, int port, long ctx,
     "GroupAdd=keep-groups\n"
     "Ulimit=memlock=-1:-1\n"
     "Environment=GUFO_MODELS_DIR=/models\n"
+    "Environment=GUFO_EXTENSIONS_DIR=/extensions\n"
     "Volume=%s:/models:z\n"
+    "Volume=%s:/extensions:z\n"
     "Exec=%s\n"
     "[Service]\n"
     "Restart=on-failure\n"
     "RestartSec=10\n"
     "TimeoutStartSec=600\n",
-    m, unit, GUFO_IMG, bind_host(), port, MODELS, args.s);
+    m, unit, GUFO_IMG, bind_host(), port, MODELS, EXTDIR, args.s);
   ap = xasprintf("%s/autostart", HERE);
   has_auto = file_exists(ap);
   free(ap);
@@ -845,6 +864,7 @@ static void write_units(void) {
   int has_auto;
   mkdir_p(UNITS);
   mkdir_p(MODELS);
+  mkdir_p(EXTDIR);
   /* cada servicio recibe solo sus variables (Open WebUI no ve la base de LiteLLM) */
   filter_env(db_env, db_pfx);
   filter_env(ll_env, ll_pfx);
@@ -2007,6 +2027,11 @@ int main(int argc, char **argv) {
     const char *gm = getenv("GUFO_MODELS");
     if (!home) die("HOME no esta definido");
     MODELS = gm && *gm ? gm : xasprintf("%s/gufo/models", home);
+    {
+      const char *ge = getenv("GUFO_EXTENSIONS");
+      EXTDIR = ge && *ge ? ge : xasprintf("%s/gufo/extensions", home);
+      mkdir_p(EXTDIR);
+    }
     UNITS = xasprintf("%s/.config/containers/systemd", home);
   }
 

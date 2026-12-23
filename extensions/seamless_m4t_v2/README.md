@@ -373,6 +373,24 @@ beam bookkeeping.
 * T2U character counts use an approximation of Python's `isalpha`/`isnumeric` for rare
   non-Latin single-character pieces.
 
+## Get the model
+
+The extension does not download anything: it loads a GGUF that you produce once from the
+original Hugging Face weights (`facebook/seamless-m4t-v2-large`, CC-BY-NC 4.0, non-commercial
+use only; the GGUF inherits that license). Python 3 and numpy are enough; steps and details
+are in [`tools/SEAMLESS_GGUF.md`](../../tools/SEAMLESS_GGUF.md):
+
+    hf download facebook/seamless-m4t-v2-large \
+      model-00001-of-00002.safetensors model-00002-of-00002.safetensors \
+      config.json generation_config.json preprocessor_config.json \
+      sentencepiece.bpe.model spm_char_lang38_tc.model --local-dir SRC
+    python3 -I tools/seamless_to_gguf.py convert SRC models/seamless-m4t-v2-large-f16.gguf --type f16
+    python3 -I tools/seamless_to_gguf.py verify  SRC models/seamless-m4t-v2-large-f16.gguf
+
+`--type` is `f32`, `f16` (4.4 GiB, recommended) or `q8_0` (2.6 GiB, same transcripts in the
+tests). Put the GGUF in a directory of its own and pass that directory to
+`gufo serve asr --model DIR` (see "Try it"). Do not commit the weights or the GGUF.
+
 ## Build and install
 
 The Gufo image already ships the compiler, CMake and the SDK; nothing needs to be

@@ -97,6 +97,7 @@ _strix_serve() {
       'component:encender o apagar piezas del stack'
       'profile:perfiles de arranque'
       'profiles:perfiles de arranque'
+      'update:actualizar Gufo y recompilar sus extensiones'
       'gufo:cualquier comando de gufo con GPU'
       'share:publicar por Cloudflare'
       'unshare:cortar el acceso publico'
@@ -132,6 +133,7 @@ _strix_serve() {
     lan)     (( CURRENT == 3 )) && compadd -- on off ;;
     logs)    (( CURRENT == 3 )) && compadd -- gufo halogen litellm webui db tunnel gufo-${^unidades//[^A-Za-z0-9]/-} ;;
     models)  compadd -- --registry ;;
+    update)  (( CURRENT == 3 )) && compadd -- --no-restart ;;
     gufo)    compadd -- serve prompt chat bench eval video transcribe speak \
                 decide diagnose extension model help ;;
   esac

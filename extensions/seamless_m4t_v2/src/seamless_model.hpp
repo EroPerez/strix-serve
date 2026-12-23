@@ -68,7 +68,7 @@ public:
   // No es seguro cambiarlo mientras otra peticion esta en curso.
   int num_beams() const { return num_beams_; }
   // Duracion maxima de un trozo de voz a texto (s; 0 = sin troceado). Por
-  // defecto 10 o SEAMLESS_M4T_CHUNK_SECONDS. Los audios mas largos se parten en
+  // defecto 8 o SEAMLESS_M4T_CHUNK_SECONDS. Los audios mas largos se parten en
   // silencios y se unen los textos.
   void set_chunk_seconds(double s) { chunk_samples_ = s > 0 ? static_cast<std::size_t>(s * 16000) : 0; }
   double chunk_seconds() const { return chunk_samples_ / 16000.0; }
@@ -91,7 +91,7 @@ private:
                   std::string* error) const;
   int max_new_tokens_ = 256;
   int num_beams_ = 1;
-  std::size_t chunk_samples_ = 10 * 16000;  // 0 = sin troceado
+  std::size_t chunk_samples_ = 8 * 16000;  // 0 = sin troceado (8 s: minimo WER en Earnings-21)
   int t2u_eos_ = 2, t2u_pad_ = 1, unit_offset_ = 4;
 };
 

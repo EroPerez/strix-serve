@@ -25,7 +25,7 @@ encoder/decoder, T2U and vocoder. On AMD GPUs it is accelerated with HIP.
 | HiFi-GAN unit vocoder (CodeHiFiGAN) | done; waveform relative RMS error < 2e-5 |
 | GPU (HIP): resident speech encoder (fp16 GEMM), resident text decoder, vocoder, attention | done, see Benchmarks |
 | Beam search (`SEAMLESS_M4T_NUM_BEAMS`), same algorithm as transformers 5.x | done; verified against `num_beams=5` |
-| Long-audio chunking for speech to text (`SEAMLESS_M4T_CHUNK_SECONDS`, default 10 s) | done; own design, not comparable to transformers |
+| Long-audio chunking for speech to text (`SEAMLESS_M4T_CHUNK_SECONDS`, default 8 s) | done; own design, tuned on one Earnings-21 call (see Benchmarks) |
 | Host memory: F16 and Q8_0 weights stay memory-mapped (no fp32 expansion) when a GPU is used | done; RSS 13.5 GB → ~0.6 GB at load (F16), ~2.3 GB peak with Q8_0 |
 | Beam search batched on the GPU (all beams in one pass over the weights, log-softmax and top-K on the device) | done; same tokens as HF |
 | T2U encoder, T2U decoder and the text-decoder pass that feeds it on the GPU | done; units identical |
@@ -38,7 +38,7 @@ encoder/decoder, T2U and vocoder. On AMD GPUs it is accelerated with HIP.
   otherwise a translation. Accepts `es`, `spa`, `Spanish`, `es-MX`... Without
   `language`, `SEAMLESS_M4T_DEFAULT_LANGUAGE` or `eng` is used (the model does not
   detect the spoken language). Audio longer than ~12 s is cut at the quietest point of
-  the last 5 s of each 10 s chunk and the texts are joined (`SEAMLESS_M4T_CHUNK_SECONDS`,
+  the last 5 s of each 8 s chunk and the texts are joined (`SEAMLESS_M4T_CHUNK_SECONDS`,
   `0` disables); the limit is now 3600 s (speech to speech included). `SEAMLESS_M4T_NUM_BEAMS=N` (1-16) turns on beam
   search for every request (Gufo has no per-request parameter for it).
 * **Text to speech** (`/v1/audio/speech`): `language` = language of the text (English
@@ -83,7 +83,7 @@ not go through Gufo, LiteLLM or Open WebUI.
 * One input string per request.
 * Chunking is our own design (transformers does not chunk). It helps a lot on long
   inputs (a 41 s concatenation of six clips collapsed into a repetition loop without it
-  and was transcribed in full with 10 s chunks), but cuts can still fall inside a
+  and was transcribed in full with chunks), but cuts can still fall inside a
   sentence and the model is sentence-level, so no WER claim is made.
 * T2U character counts use an approximation of `str.isalpha/isnumeric` for single
   non-Latin characters (`src/t2u.cpp`); it only affects the duration of rare
@@ -183,7 +183,7 @@ The extension was built with `gufo extension install` and loaded in `gufo serve 
 | ASR, `language=xx` | HTTP 400 (`invalid_transcription_request`) |
 | ASR, 8 ms clip | HTTP 400, "audio shorter than 25 ms" |
 | ASR, 8 kHz stereo MP3 | HTTP 200 (downmixed and resampled by Gufo) |
-| ASR, 62 s clip | HTTP 200, chunked into 10 s pieces, full transcript (ten repetitions of the phrase) |
+| ASR, 62 s clip | HTTP 200, chunked into 8 s pieces, full transcript (ten repetitions of the phrase) |
 | TTS, `voice=same`, `spa` and default voice | HTTP 200, 16 kHz mono WAV |
 | TTS, unknown voice | HTTP 400 |
 | Round trip: synthesized WAV fed back to ASR | original text recovered ("Hello, how are you today?", "Hola, ¿cómo estás hoy?") |
@@ -229,7 +229,7 @@ accumulation roughly halved the rest. What remains for 62 s is mostly attention.
 | 5.1 s clip, first | 922 ms | 437 ms | 481 ms | 23 |
 | 5.1 s clip, warm | 414 ms | 98 ms | 313 ms | 23 |
 | 6.3 s clip → French | 401 ms | 94 ms | 305 ms | 24 |
-| 62.6 s clip (7 chunks of ≤10 s, 255 tokens) | 4.2 s | 995 ms | 3147 ms | 255 |
+| 62.6 s clip (chunked, 255 tokens) | 4.2 s | 995 ms | 3147 ms | 255 |
 | 41.5 s, six clips joined (chunked) | 2.2 s | 668 ms | 1507 ms | 123 |
 
 For comparison, the previous version (host-expanded weights, GPU products only) took
@@ -246,6 +246,34 @@ batch-size-specialised kernel were tried afterwards and only moved the decoder f
 ~0.75 s to ~0.71 s; profiling shows ~20 ms of GPU time per token against ~12 ms for greedy
 (5 sequences' attention, KV-cache gather and the 256k-row LM head), plus ~6 ms of host
 bookkeeping per token.
+
+**Word error rate on a real long recording (Earnings-21).** One earnings call from the
+public `Revai/earnings21` dataset (CC-BY-SA 4.0): file `4386541`, 18.3 min, 16 kHz mono,
+2781 reference words (downloaded only for this test, not stored in the repository).
+Greedy, F16 GGUF, GPU, English audio with `language=eng`. WER is a plain word-level
+edit distance after lower-casing and stripping punctuation, with no number or
+spelling normalization (so digits vs. words and "okay"/"ok" count as errors); it is a
+relative figure for comparing chunk sizes, not a benchmark number.
+
+| Chunk | Words out | WER | Time (encoder + decoder) |
+|---|---|---|---|
+| 4 s | 2989 | 26.3 % | 22.3 s + 59.9 s |
+| 6 s | 2910 | 21.3 % | 19.5 s + 54.9 s |
+| **8 s (default)** | 2856 | **18.1 %** | 18.6 s + 51.0 s |
+| 10 s | 2821 | 18.9 % | 18.9 s + 49.2 s |
+| 12 s | 2745 | 22.8 % | 18.7 s + 46.7 s |
+| 20 s | 2382 | 31.7 % | 18.4 s + 40.2 s |
+| 30 s | 1955 | 47.2 % | 20.0 s + 32.7 s |
+| 8 s, 5 beams | 2882 | 17.7 % | 18.9 s + 102.5 s |
+| 10 s, 5 beams | 2823 | 17.7 % | 18.9 s + 95.4 s |
+
+Long chunks lose words (the model is trained on sentence-sized inputs and summarizes
+or stops early: 30 s chunks drop 30 % of the words), very short ones cut words in half
+and hurt context, so the optimum is around 8–10 s. The default changed from 10 s to 8 s
+on this evidence; it comes from a single recording and a single speaker mix, so treat
+the exact optimum as approximate. Real-time factor of the whole pass: ~7.5× faster than
+real time (18.3 min in ~2.3 min including decoding). Beams help by 0.4 points here and
+double the decoder time.
 
 **Speech to speech (`seamless_server`, GPU), 6.3 s input → Spanish, 290 units:**
 
@@ -290,7 +318,7 @@ beam bookkeeping.
 * Beam search was verified on 11 cases (4 of which differ from greedy output in HF) with
   transformers 5.27.1; other versions changed this algorithm before, so a transformers
   upgrade may require regenerating the data.
-* Chunking has no reference implementation; its only test is the qualitative one above.
+* Chunking has no reference implementation; it was evaluated by WER on one 18 min recording (see Benchmarks) and qualitatively on a 41 s concatenation.
 * Single clip per speech case; no WER/BLEU evaluation, only exact agreement with the
   reference implementation on the listed cases.
 * Benchmarks are single runs on one machine. No end-to-end CPU-only HTTP ASR run was
@@ -332,8 +360,8 @@ compiled in; otherwise `src/gpu_stub.cpp` is used and everything runs on the CPU
    of ~1.6 s of encoder time, so the upper bound is well under 0.5 s; packed fp16 dot
    products would need a numerical study against the fp32 reference (matrix-core tiles
    would be the real fix). Deliberately not done.
-2. Evaluate chunking with a real long recording (WER) and tune the default chunk length;
-   no such recording was available offline for this work.
+2. Normalized WER (numbers, spellings) and more recordings to confirm the chunk length;
+   the current figure comes from one call.
 3. Per-request beam count through Gufo: not possible today, its API has no
    extension-specific options. Beams are set with `SEAMLESS_M4T_NUM_BEAMS` or, in
    `seamless_server`, with `beams=`.

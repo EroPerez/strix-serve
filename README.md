@@ -469,7 +469,12 @@ y con los que no expone el stack: `diagnose`, `bench`, `eval`, `transcribe`,
 
 #### Extensiones propias
 
-    strix-serve gufo extension install extensions/seamless_m4t_v2 --yes
+Las extensiones de Gufo (SeamlessM4T v2, SeamlessExpressive) y el conversor a GGUF viven
+en su propio repositorio, [EroPerez/gufo-extensions](https://github.com/EroPerez/gufo-extensions).
+Clónalo e instala una desde su carpeta:
+
+    git clone https://github.com/EroPerez/gufo-extensions
+    strix-serve gufo extension install gufo-extensions/extensions/seamless_m4t_v2 --yes
     strix-serve gufo extension list
 
 La carpeta local se monta en el contenedor y la extensión queda instalada en

@@ -1,6 +1,7 @@
 #pragma GCC optimize("O3")
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 
@@ -265,6 +266,26 @@ bool UnitModel::Generate(const std::vector<int>& seq, const float* dec_hidden,
   AddScaled(h.get(), pos.data(), T, H, m.alpha);
 
   // 5) capas del decodificador (post-LN, bidireccional, conv en vez de FFN)
+  if (gpu::Enabled() && hd == 64 && !(std::getenv("SEAMLESS_M4T_GPU_T2U") != nullptr && std::getenv("SEAMLESS_M4T_GPU_T2U")[0] == '0')) {
+    auto E = [](const Linear& l) {
+      return gpu::EncLin{l.AsGpu(), l.b.empty() ? nullptr : l.b.data(), l.out, l.in};
+    };
+    gpu::T2uRef ref;
+    ref.hidden = H; ref.heads = heads; ref.vocab = m.cfg.vocab;
+    ref.ln_g = m.dec_ln.gamma.data(); ref.ln_b = m.dec_ln.beta.data();
+    ref.lm = gpu::EncLin{m.embed_tokens.AsGpu(), nullptr, m.embed_tokens.out, m.embed_tokens.in};
+    for (const T2uDecLayer& Ly : m.dec) {
+      gpu::T2uLayerRef lr;
+      lr.sa.q = E(Ly.sa.q); lr.sa.k = E(Ly.sa.k); lr.sa.v = E(Ly.sa.v); lr.sa.o = E(Ly.sa.o);
+      lr.sa_g = Ly.sa_ln.gamma.data(); lr.sa_b = Ly.sa_ln.beta.data();
+      lr.conv1 = E(Ly.conv1); lr.conv2 = E(Ly.conv2);
+      lr.cn_g = Ly.conv_ln.gamma.data(); lr.cn_b = Ly.conv_ln.beta.data();
+      ref.layers.push_back(lr);
+    }
+    if (gpu::RunT2uDecoder(ref, h.get(), T, units)) {
+      return true;
+    }
+  }
   Buf q(T, H), k(T, H), v(T, H), ctx(T, H), tmp(T, H);
   std::vector<float> a, b;
   for (const T2uDecLayer& Ly : m.dec) {

@@ -3,6 +3,8 @@
 #include "gpu.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #include <cctype>
 #include <map>
@@ -114,6 +116,12 @@ std::unique_ptr<SeamlessModel> SeamlessModel::Open(const std::string& path,
       out->raw_elements = static_cast<std::size_t>(t->elements);
       return true;
     }
+    if (out->allow_raw && t->type == static_cast<std::uint32_t>(GgufType::kQ8_0) &&
+        t->dims.size() == 2 && t->dims[0] % 32 == 0) {
+      out->q8 = t->data;
+      out->raw_elements = static_cast<std::size_t>(t->elements);
+      return true;
+    }
     return gp->ToFloat(*t, &out->data, err);
   };
   m->speech_ = SpeechEncoder::Load(source, ec, error);
@@ -214,6 +222,35 @@ bool SeamlessModel::TranslateText(const std::string& text, const std::string& sr
   return true;
 }
 
+namespace {
+// Puntos de corte [0, ..., samples] para trozos de ~chunk muestras: cada corte va en
+// el tramo mas silencioso (ventanas de 100 ms) de los ultimos 5 s del trozo. Propio:
+// transformers no trocea.
+std::vector<std::size_t> ChunkBounds(const float* pcm, std::size_t samples, std::size_t chunk) {
+  const std::size_t kWin = 160, kBack = 5 * 16000, kMin = 16000;  // 10 ms, 5 s, 1 s
+  std::vector<std::size_t> cuts{0};
+  std::size_t begin = 0;
+  while (begin < samples) {
+    std::size_t end = std::min(samples, begin + chunk);
+    if (samples - end < kMin) end = samples;  // no dejar un resto minimo
+    if (end < samples) {
+      const std::size_t lo = std::max(begin + kMin, end > kBack ? end - kBack : 0);
+      std::size_t best = end;
+      double best_e = 1e300;
+      for (std::size_t p = lo; p + 10 * kWin <= end; p += kWin) {
+        double e = 0;
+        for (std::size_t i = 0; i < 10 * kWin; ++i) e += static_cast<double>(pcm[p + i]) * pcm[p + i];
+        if (e < best_e) { best_e = e; best = p + 5 * kWin; }
+      }
+      end = best;
+    }
+    cuts.push_back(end);
+    begin = end;
+  }
+  return cuts;
+}
+}  // namespace
+
 bool SeamlessModel::TranslateSpeech(const float* pcm, std::size_t samples,
                                     const std::string& tgt, int max_new,
                                     TextResult* out, std::string* error,
@@ -223,37 +260,20 @@ bool SeamlessModel::TranslateSpeech(const float* pcm, std::size_t samples,
     if (error != nullptr) *error = "unsupported language: " + tgt;
     return false;
   }
-  // Audios largos: se parten en trozos de ~chunk_samples_ cortando en el punto
-  // mas silencioso de los ultimos 5 s, y se unen los textos. (transformers no
-  // trocea: esto es propio, util porque la atencion del encoder es cuadratica.)
+  // Audios largos: se parten en trozos (ver ChunkBounds) y se unen los textos.
   if (chunk_samples_ > 0 && samples > chunk_samples_ + chunk_samples_ / 4) {
-    const std::size_t kWin = 160, kBack = 5 * 16000, kMin = 16000;  // 10 ms, 5 s, 1 s
-    std::size_t begin = 0;
+    const std::vector<std::size_t> cuts = ChunkBounds(pcm, samples, chunk_samples_);
     TextResult total;
     std::string joined;
-    while (begin < samples) {
-      std::size_t end = std::min(samples, begin + chunk_samples_);
-      if (samples - end < kMin) end = samples;  // no dejar un resto minimo
-      if (end < samples) {
-        const std::size_t lo = std::max(begin + kMin, end > kBack ? end - kBack : 0);
-        std::size_t best = end;
-        double best_e = 1e300;
-        for (std::size_t p = lo; p + 10 * kWin <= end; p += kWin) {
-          double e = 0;
-          for (std::size_t i = 0; i < 10 * kWin; ++i) e += static_cast<double>(pcm[p + i]) * pcm[p + i];
-          if (e < best_e) { best_e = e; best = p + 5 * kWin; }
-        }
-        end = best;
-      }
+    for (std::size_t i = 0; i + 1 < cuts.size(); ++i) {
       TextResult one;
-      if (!TranslateSpeech(pcm + begin, end - begin, tgt, max_new, &one, error)) return false;
+      if (!TranslateSpeech(pcm + cuts[i], cuts[i + 1] - cuts[i], tgt, max_new, &one, error)) return false;
       if (!one.text.empty()) joined += (joined.empty() ? "" : " ") + one.text;
       total.ids.insert(total.ids.end(), one.ids.begin(), one.ids.end());
       total.features_ms += one.features_ms;
       total.encode_ms += one.encode_ms;
       total.decode_ms += one.decode_ms;
       total.input_frames += one.input_frames;
-      begin = end;
     }
     total.text = joined;
     *out = std::move(total);
@@ -349,6 +369,32 @@ bool SeamlessModel::SpeechToSpeech(const float* pcm, std::size_t samples,
   if (tl < 0) {
     if (error != nullptr) *error = "unsupported language: " + tgt;
     return false;
+  }
+  if (chunk_samples_ > 0 && samples > chunk_samples_ + chunk_samples_ / 4) {
+    // Audio largo: un trozo a la vez; se unen textos, unidades y ondas.
+    const std::vector<std::size_t> cuts = ChunkBounds(pcm, samples, chunk_samples_);
+    SpeechResult total;
+    std::string joined;
+    for (std::size_t i = 0; i + 1 < cuts.size(); ++i) {
+      SpeechResult one;
+      if (!SpeechToSpeech(pcm + cuts[i], cuts[i + 1] - cuts[i], tgt, speaker, max_new, &one, error))
+        return false;
+      if (!one.text.text.empty()) joined += (joined.empty() ? "" : " ") + one.text.text;
+      total.text.ids.insert(total.text.ids.end(), one.text.ids.begin(), one.text.ids.end());
+      total.units.insert(total.units.end(), one.units.begin(), one.units.end());
+      const std::size_t keep = std::min(one.trimmed_samples, one.wav.size());
+      total.wav.insert(total.wav.end(), one.wav.begin(), one.wav.begin() + keep);
+      total.text.features_ms += one.text.features_ms;
+      total.text.encode_ms += one.text.encode_ms;
+      total.text.decode_ms += one.text.decode_ms;
+      total.text.input_frames += one.text.input_frames;
+      total.t2u_ms += one.t2u_ms;
+      total.vocoder_ms += one.vocoder_ms;
+    }
+    total.text.text = joined;
+    total.trimmed_samples = total.wav.size();
+    *out = std::move(total);
+    return true;
   }
   const double t0 = NowMs();
   std::vector<float> feats;

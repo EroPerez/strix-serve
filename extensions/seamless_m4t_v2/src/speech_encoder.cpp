@@ -257,9 +257,10 @@ struct Loader {
     t.allow_raw = UseLazyWeights();
     if (!ok) return;
     if (!source(p + ".weight", &t, error)) { ok = false; return; }
-    if (t.h16 != nullptr) {
+    if (t.h16 != nullptr || t.q8 != nullptr) {
       if (t.raw_elements != n) { ok = false; if (error) *error = p + ".weight: unexpected size"; return; }
       l->h16 = t.h16;
+      l->q8 = t.q8;
       params += n;
     } else {
       if (t.data.size() != n) { ok = false; if (error) *error = p + ".weight: unexpected size"; return; }
@@ -382,7 +383,7 @@ bool SpeechEncoder::Encode(const float* features, int T,
   if ((!dump || force_gpu) && hd == 64 && gpu::Enabled() &&
       !(std::getenv("SEAMLESS_M4T_GPU_ENCODER") && std::getenv("SEAMLESS_M4T_GPU_ENCODER")[0] == '0')) {
     auto el = [](const Linear& l) {
-      return gpu::EncLin{gpu::Weight{l.h16 != nullptr ? nullptr : l.w.data(), l.h16},
+      return gpu::EncLin{l.AsGpu(),
                          l.b.empty() ? nullptr : l.b.data(), l.out, l.in};
     };
     auto ef = [&](const Ffn& f) { return gpu::EncFfn{el(f.up), el(f.down)}; };

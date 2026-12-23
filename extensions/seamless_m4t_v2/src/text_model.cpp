@@ -169,21 +169,6 @@ void InitState(const TextModel::Impl& m, DecState* st, const float* enc, int S,
 
 }  // namespace
 
-bool TextModel::DecoderHidden(const std::vector<int>& tokens, const float* enc,
-                              int S, std::vector<float>* hidden,
-                              std::string* error) const {
-  const Impl& m = *impl_;
-  const int N = static_cast<int>(tokens.size());
-  if (N == 0 || S <= 0) {
-    if (error != nullptr) *error = "empty decoder input";
-    return false;
-  }
-  DecState st;
-  InitState(m, &st, enc, S, N);
-  RunDecoder(m, st, tokens.data(), N, hidden);
-  return true;
-}
-
 namespace {
 
 // Referencias de pesos para el decodificador residente de la GPU.
@@ -195,7 +180,7 @@ struct GpuRefs {
 
 void MakeGpuRefs(const TextModel::Impl& m, const DecState& st, GpuRefs* g) {
   g->layers.resize(m.dec.size());
-  auto W = [](const Linear& x) { return gpu::Weight{x.h16 != nullptr ? nullptr : x.w.data(), x.h16}; };
+  auto W = [](const Linear& x) { return x.AsGpu(); };
   for (std::size_t l = 0; l < m.dec.size(); ++l) {
     const DecLayer& L = m.dec[l];
     g->layers[l] = {L.sa_ln.gamma.data(), L.sa_ln.beta.data(),
@@ -205,6 +190,8 @@ void MakeGpuRefs(const TextModel::Impl& m, const DecState& st, GpuRefs* g) {
                     W(L.ca.q), L.ca.q.b.data(), W(L.ca.o), L.ca.o.b.data(),
                     L.ffn_ln.gamma.data(), L.ffn_ln.beta.data(),
                     W(L.fc1), L.fc1.b.data(), W(L.fc2), L.fc2.b.data()};
+    g->layers[l].ckw = W(L.ca.k); g->layers[l].ckb = L.ca.k.b.data();
+    g->layers[l].cvw = W(L.ca.v); g->layers[l].cvb = L.ca.v.b.data();
     g->cks.push_back(st.ck[l].data());
     g->cvs.push_back(st.cv[l].data());
   }
@@ -214,7 +201,7 @@ void MakeGpuRefs(const TextModel::Impl& m, const DecState& st, GpuRefs* g) {
   g->ref.ffn = m.cfg.ffn;
   g->ref.vocab = m.cfg.vocab;
   g->ref.layer = g->layers.data();
-  g->ref.embed = gpu::Weight{m.shared.h16 != nullptr ? nullptr : m.shared.w.data(), m.shared.h16};
+  g->ref.embed = m.shared.AsGpu();
   g->ref.final_ln_g = m.dec_ln.gamma.data();
   g->ref.final_ln_b = m.dec_ln.beta.data();
 }
@@ -222,67 +209,101 @@ void MakeGpuRefs(const TextModel::Impl& m, const DecState& st, GpuRefs* g) {
 // ---- Busqueda con haz -----------------------------------------------------
 // Replica _beam_search de transformers 5.x (length_penalty = 1, early_stopping
 // = False, sin muestreo): K = 2 * num_beams candidatas por paso.
+// K mejores (log-prob, id) de un haz, ordenadas (empates: indice menor primero).
+struct Top { std::vector<float> lp; std::vector<int> id; };
+
+// log-softmax y K mayores de un vector de logits [vocab].
+void HostTop(const float* lg, int vocab, int K, Top* out) {
+  float mx = lg[0];
+  for (int i = 1; i < vocab; ++i) mx = std::max(mx, lg[i]);
+  double sum = 0.0;
+  for (int i = 0; i < vocab; ++i) sum += std::exp(static_cast<double>(lg[i] - mx));
+  const float lse = mx + static_cast<float>(std::log(sum));
+  std::vector<std::pair<float, int>> top;
+  top.reserve(static_cast<std::size_t>(K) + 1);
+  float floor_v = -INFINITY;
+  for (int i = 0; i < vocab; ++i) {
+    const float v = lg[i];
+    if (static_cast<int>(top.size()) == K && v <= floor_v) continue;
+    auto it = top.end();
+    while (it != top.begin() && (it - 1)->first < v) --it;
+    top.insert(it, {v, i});
+    if (static_cast<int>(top.size()) > K) top.pop_back();
+    if (static_cast<int>(top.size()) == K) floor_v = top.back().first;
+  }
+  out->lp.resize(K); out->id.resize(K);
+  for (int k = 0; k < K; ++k) { out->lp[k] = top[k].first - lse; out->id[k] = top[k].second; }
+}
+
 class BeamRunner {
 public:
   virtual ~BeamRunner() = default;
-  // Procesa el prefijo en el haz 0 y deja sus logits en *logits.
-  virtual bool Start(const std::vector<int>& prefix, std::vector<float>* logits) = 0;
+  // Procesa el prefijo y deja en *top las K mejores (log-prob, id) del haz 0.
+  virtual bool Start(const std::vector<int>& prefix, int K, Top* top) = 0;
   // Nuevo haz i = copia del haz `parent[i]` + token[i] en la posicion `pos`.
-  // Solo se calculan los logits de los haces con active[i].
+  // Rellena top[i] para los haces con active[i].
   virtual bool Advance(const std::vector<int>& parent, const std::vector<int>& token,
-                       const std::vector<char>& active, int pos,
-                       std::vector<std::vector<float>>* logits) = 0;
+                       const std::vector<char>& active, int pos, int K,
+                       std::vector<Top>* top) = 0;
 };
 
 class GpuBeams final : public BeamRunner {
 public:
-  GpuBeams(std::vector<std::unique_ptr<gpu::DecodeSession>> s, int n)
-      : cur_(n), nxt_(n) {
-    for (int i = 0; i < n; ++i) { cur_[i] = std::move(s[i]); nxt_[i] = std::move(s[n + i]); }
-  }
-  bool Start(const std::vector<int>& prefix, std::vector<float>* logits) override {
-    const int N0 = static_cast<int>(prefix.size());
-    for (int i = 0; i + 1 < N0; ++i) {
-      int dummy;
-      if (!cur_[0]->Step(prefix[i], i, false, &dummy)) return false;
+  GpuBeams(std::unique_ptr<gpu::BatchDecodeSession> s, int n) : s_(std::move(s)), n_(n) {}
+  bool Start(const std::vector<int>& prefix, int K, Top* top) override {
+    // Todos los haces procesan el prefijo igual (caches identicas); el haz 0 da el resultado.
+    std::vector<int> tok(n_);
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+      std::fill(tok.begin(), tok.end(), prefix[i]);
+      if (!s_->Step(tok.data(), nullptr, static_cast<int>(i), K, &lp_, &id_)) return false;
     }
-    return cur_[0]->StepLogits(prefix[N0 - 1], N0 - 1, logits->data());
+    top->lp.assign(lp_.begin(), lp_.begin() + K);
+    top->id.assign(id_.begin(), id_.begin() + K);
+    return true;
   }
   bool Advance(const std::vector<int>& parent, const std::vector<int>& token,
-               const std::vector<char>& active, int pos,
-               std::vector<std::vector<float>>* logits) override {
-    for (std::size_t i = 0; i < cur_.size(); ++i) {
-      if (!active[i]) continue;
-      if (!nxt_[i]->CopySelfCacheFrom(*cur_[parent[i]], pos) ||
-          !nxt_[i]->StepLogits(token[i], pos, (*logits)[i].data()))
-        return false;
-    }
-    cur_.swap(nxt_);
+               const std::vector<char>& active, int pos, int K, std::vector<Top>* top) override {
+    std::vector<int> par(parent), tok(token);
+    for (int i = 0; i < n_; ++i)
+      if (!active[i]) { par[i] = 0; tok[i] = 0; }
+    if (!s_->Step(tok.data(), par.data(), pos, K, &lp_, &id_)) return false;
+    for (int i = 0; i < n_; ++i)
+      if (active[i]) {
+        (*top)[i].lp.assign(lp_.begin() + i * K, lp_.begin() + (i + 1) * K);
+        (*top)[i].id.assign(id_.begin() + i * K, id_.begin() + (i + 1) * K);
+      }
     return true;
   }
 private:
-  std::vector<std::unique_ptr<gpu::DecodeSession>> cur_, nxt_;
+  std::unique_ptr<gpu::BatchDecodeSession> s_;
+  int n_;
+  std::vector<float> lp_;
+  std::vector<int> id_;
 };
 
 class CpuBeams final : public BeamRunner {
 public:
   CpuBeams(const TextModel::Impl& m, const DecState& base, int n)
       : m_(m), cur_(n, base), nxt_(n, base) {}
-  bool Start(const std::vector<int>& prefix, std::vector<float>* logits) override {
+  bool Start(const std::vector<int>& prefix, int K, Top* top) override {
     std::vector<float> hidden;
     RunDecoder(m_, cur_[0], prefix.data(), static_cast<int>(prefix.size()), &hidden);
-    return Last(hidden, logits->data());
+    std::vector<float> lg(static_cast<std::size_t>(m_.cfg.vocab));
+    Last(hidden, lg.data());
+    HostTop(lg.data(), m_.cfg.vocab, K, top);
+    return true;
   }
   bool Advance(const std::vector<int>& parent, const std::vector<int>& token,
-               const std::vector<char>& active, int pos,
-               std::vector<std::vector<float>>* logits) override {
+               const std::vector<char>& active, int pos, int K, std::vector<Top>* top) override {
     (void)pos;
+    std::vector<float> lg(static_cast<std::size_t>(m_.cfg.vocab));
     for (std::size_t i = 0; i < cur_.size(); ++i) {
       if (!active[i]) continue;
       nxt_[i] = cur_[parent[i]];
       std::vector<float> hidden;
       RunDecoder(m_, nxt_[i], &token[i], 1, &hidden);
-      Last(hidden, (*logits)[i].data());
+      Last(hidden, lg.data());
+      HostTop(lg.data(), m_.cfg.vocab, K, &(*top)[i]);
     }
     cur_.swap(nxt_);
     return true;
@@ -311,8 +332,8 @@ bool BeamSearch(BeamRunner& run, const std::vector<int>& prefix, int max_new, in
   std::vector<float> fin_score(n, kNeg);
   std::vector<char> fin_flag(n, 0);
   bool unsat = true;
-  std::vector<std::vector<float>> logits(n, std::vector<float>(static_cast<std::size_t>(vocab)));
-  if (!run.Start(prefix, &logits[0])) return false;
+  std::vector<Top> tops(n);
+  if (!run.Start(prefix, K, &tops[0])) return false;
   std::vector<char> active(n, 0);
   active[0] = 1;
   int cur_len = P;
@@ -321,28 +342,8 @@ bool BeamSearch(BeamRunner& run, const std::vector<int>& prefix, int max_new, in
     std::vector<Cand> cand;
     for (int b = 0; b < n; ++b) {
       if (!active[b]) continue;
-      const std::vector<float>& lg = logits[b];
-      float mx = lg[0];
-      for (int i = 1; i < vocab; ++i) mx = std::max(mx, lg[i]);
-      double sum = 0.0;
-      for (int i = 0; i < vocab; ++i) sum += std::exp(static_cast<double>(lg[i] - mx));
-      const float lse = mx + static_cast<float>(std::log(sum));
-      // K mayores logits (mismo orden que los log-probs): insercion en un vector
-      // ordenado de K elementos; empates por indice menor.
-      std::vector<std::pair<float, int>> top;
-      top.reserve(static_cast<std::size_t>(K) + 1);
-      float floor_v = -INFINITY;
-      for (int i = 0; i < vocab; ++i) {
-        const float v = lg[i];
-        if (static_cast<int>(top.size()) == K && v <= floor_v) continue;
-        auto it = top.end();
-        while (it != top.begin() && (it - 1)->first < v) --it;
-        top.insert(it, {v, i});
-        if (static_cast<int>(top.size()) > K) top.pop_back();
-        if (static_cast<int>(top.size()) == K) floor_v = top.back().first;
-      }
-      for (auto& t : top) t.first = (t.first - lse) + run_score[b];
-      for (int k = 0; k < K; ++k) cand.push_back({top[k].first, b, top[k].second});
+      for (int k = 0; k < K; ++k)
+        cand.push_back({tops[b].lp[k] + run_score[b], b, tops[b].id[k]});
     }
     std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& c) {
       if (a.score != c.score) return a.score > c.score;
@@ -416,13 +417,36 @@ bool BeamSearch(BeamRunner& run, const std::vector<int>& prefix, int max_new, in
       std::fprintf(stderr, "\n");
     }
     if (!(unsat && !all_hit)) break;
-    if (!run.Advance(parent, token, active, cur_len - 1, &logits)) return false;
+    if (!run.Advance(parent, token, active, cur_len - 1, K, &tops)) return false;
   }
   *out = fin_seq[0];
   return true;
 }
 
 }  // namespace
+
+bool TextModel::DecoderHidden(const std::vector<int>& tokens, const float* enc,
+                              int S, std::vector<float>* hidden,
+                              std::string* error) const {
+  const Impl& m = *impl_;
+  const int N = static_cast<int>(tokens.size());
+  if (N == 0 || S <= 0) {
+    if (error != nullptr) *error = "empty decoder input";
+    return false;
+  }
+  if (gpu::Enabled()) {
+    DecState empty;  // MakeGpuRefs solo necesita los punteros de las cruzadas (no se usan aqui)
+    empty.ck.assign(m.dec.size(), {});
+    empty.cv.assign(m.dec.size(), {});
+    GpuRefs g;
+    MakeGpuRefs(m, empty, &g);
+    if (gpu::DecoderPrefill(g.ref, S, enc, tokens.data(), N, hidden)) return true;
+  }
+  DecState st;
+  InitState(m, &st, enc, S, N);
+  RunDecoder(m, st, tokens.data(), N, hidden);
+  return true;
+}
 
 bool TextModel::Generate(const float* enc, int S, const std::vector<int>& prefix,
                          int max_new, std::vector<int>* out,
@@ -444,8 +468,8 @@ bool TextModel::Generate(const float* enc, int S, const std::vector<int>& prefix
     if (use_gpu_b) {
       GpuRefs g;
       MakeGpuRefs(m, st, &g);
-      auto sess = gpu::CreateBeamSessions(g.ref, S, N0 + max_new, g.cks, g.cvs, 2 * num_beams);
-      if (!sess.empty()) run = std::make_unique<GpuBeams>(std::move(sess), num_beams);
+      auto sess = gpu::CreateBatchSession(g.ref, S, N0 + max_new, num_beams, g.cks, g.cvs);
+      if (sess) run = std::make_unique<GpuBeams>(std::move(sess), num_beams);
     }
     if (!run) run = std::make_unique<CpuBeams>(m, st, num_beams);
     if (!BeamSearch(*run, prefix, max_new, num_beams, m.cfg.vocab, m.cfg.eos, out)) {
@@ -463,7 +487,7 @@ bool TextModel::Generate(const float* enc, int S, const std::vector<int>& prefix
     std::vector<const float*> cks, cvs;
     for (std::size_t l = 0; l < m.dec.size(); ++l) {
       const DecLayer& L = m.dec[l];
-      auto W = [](const Linear& x) { return gpu::Weight{x.h16 != nullptr ? nullptr : x.w.data(), x.h16}; };
+      auto W = [](const Linear& x) { return x.AsGpu(); };
       refs[l] = {L.sa_ln.gamma.data(), L.sa_ln.beta.data(),
                  W(L.sa.q), L.sa.q.b.data(), W(L.sa.k), L.sa.k.b.data(),
                  W(L.sa.v), L.sa.v.b.data(), W(L.sa.o), L.sa.o.b.data(),
@@ -481,7 +505,7 @@ bool TextModel::Generate(const float* enc, int S, const std::vector<int>& prefix
     ref.ffn = m.cfg.ffn;
     ref.vocab = m.cfg.vocab;
     ref.layer = refs.data();
-    ref.embed = gpu::Weight{m.shared.h16 != nullptr ? nullptr : m.shared.w.data(), m.shared.h16};
+    ref.embed = m.shared.AsGpu();
     ref.final_ln_g = m.dec_ln.gamma.data();
     ref.final_ln_b = m.dec_ln.beta.data();
     if (auto session = gpu::CreateDecodeSession(ref, S, N0 + max_new, cks, cvs)) {

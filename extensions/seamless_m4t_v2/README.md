@@ -26,7 +26,10 @@ encoder/decoder, T2U and vocoder. On AMD GPUs it is accelerated with HIP.
 | GPU (HIP): resident speech encoder (fp16 GEMM), resident text decoder, vocoder, attention | done, see Benchmarks |
 | Beam search (`SEAMLESS_M4T_NUM_BEAMS`), same algorithm as transformers 5.x | done; verified against `num_beams=5` |
 | Long-audio chunking for speech to text (`SEAMLESS_M4T_CHUNK_SECONDS`, default 10 s) | done; own design, not comparable to transformers |
-| Host memory: F16 weights stay memory-mapped (no fp32 expansion) when a GPU is used | done; RSS 13.5 GB → ~0.6 GB at load |
+| Host memory: F16 and Q8_0 weights stay memory-mapped (no fp32 expansion) when a GPU is used | done; RSS 13.5 GB → ~0.6 GB at load (F16), ~2.3 GB peak with Q8_0 |
+| Beam search batched on the GPU (all beams in one pass over the weights, log-softmax and top-K on the device) | done; same tokens as HF |
+| T2U decoder and the text-decoder pass that feeds it on the GPU | done; units identical |
+| Long-audio chunking for speech to speech | done (same design as speech to text) |
 
 ### What is exposed in Gufo
 
@@ -36,7 +39,7 @@ encoder/decoder, T2U and vocoder. On AMD GPUs it is accelerated with HIP.
   `language`, `SEAMLESS_M4T_DEFAULT_LANGUAGE` or `eng` is used (the model does not
   detect the spoken language). Audio longer than ~12 s is cut at the quietest point of
   the last 5 s of each 10 s chunk and the texts are joined (`SEAMLESS_M4T_CHUNK_SECONDS`,
-  `0` disables); the limit is now 3600 s. `SEAMLESS_M4T_NUM_BEAMS=N` (1-16) turns on beam
+  `0` disables); the limit is now 3600 s (speech to speech included). `SEAMLESS_M4T_NUM_BEAMS=N` (1-16) turns on beam
   search for every request (Gufo has no per-request parameter for it).
 * **Text to speech** (`/v1/audio/speech`): `language` = language of the text (English
   by default); `voice` = output language plus an optional speaker, e.g. `spa`,
@@ -67,10 +70,9 @@ Example:
 
 It returns a 16 kHz mono WAV; the translated text is in the `X-Text` header
 (URL-escaped). It accepts PCM16/24 or float32 WAV at any sample rate and channel count
-(converted to 16 kHz mono), up to 300 s for speech to speech and 3600 s for
-`/translations` (which chunks long audio). It serves one request at a time and has no
+(converted to 16 kHz mono), up to 3600 s on both endpoints (long audio is chunked). It serves one request at a time and has no
 authentication: do not expose it outside the machine. Measured on GPU: 6 s of audio in
-~0.8 s once warm (encoder 0.09 s, decoder 0.37 s, T2U 0.2 s, vocoder 0.11 s). It does
+~0.7 s once warm (encoder 0.10 s, decoder 0.38 s, T2U 0.11 s, vocoder 0.12 s). It does
 not go through Gufo, LiteLLM or Open WebUI.
 
 ### Known limits
@@ -78,7 +80,7 @@ not go through Gufo, LiteLLM or Open WebUI.
 * At most 256 new tokens per chunk. Beam search uses `length_penalty = 1.0` and
   `early_stopping = False` (the transformers defaults); no sampling, no other logits
   processors.
-* One input string per request. Speech to speech is not chunked (limit 300 s).
+* One input string per request.
 * Chunking is our own design (transformers does not chunk). It helps a lot on long
   inputs (a 41 s concatenation of six clips collapsed into a repetition loop without it
   and was transcribed in full with 10 s chunks), but cuts can still fall inside a
@@ -87,13 +89,14 @@ not go through Gufo, LiteLLM or Open WebUI.
   non-Latin characters (`src/t2u.cpp`); it only affects the duration of rare
   punctuation marks.
 * With a GPU and an **F16** GGUF the weights are not expanded on the host: the GPU
-  uploads the memory-mapped fp16 tensors as they are. F32 and Q8_0 GGUFs, and CPU-only
-  runs, still expand to float32 in RAM (~13.5 GB RSS for the F16 model).
+  uploads the memory-mapped fp16 tensors as they are; with a Q8_0 GGUF the raw blocks
+  are uploaded and dequantized to fp16 on the device. F32 GGUFs and CPU-only runs still
+  expand to float32 in RAM (~13.5 GB RSS for the F16 model).
 * The speech encoder runs its matrix products in fp16 with fp32 accumulation on the GPU
-  (see Correctness). Beam search is not batched: each beam re-reads the decoder weights,
-  so 5 beams cost ~5× greedy per token.
+  (see Correctness). Beam search runs all beams in one pass, but its log-softmax/top-K
+  kernel and the cache reordering still make 5 beams cost ~2× greedy per token.
 * The GPU is dropped automatically on any HIP error. Switches: `SEAMLESS_M4T_GPU=0` (all),
-  `SEAMLESS_M4T_GPU_DECODER=0`, `SEAMLESS_M4T_GPU_ENCODER=0`, `SEAMLESS_M4T_GPU_VOCODER=0`,
+  `SEAMLESS_M4T_GPU_DECODER=0`, `SEAMLESS_M4T_GPU_ENCODER=0`, `SEAMLESS_M4T_GPU_VOCODER=0`, `SEAMLESS_M4T_GPU_T2U=0`,
   `SEAMLESS_M4T_FP16_GEMM=0` (encoder products in fp32), `SEAMLESS_M4T_LAZY_WEIGHTS=0`
   (expand weights on the host).
 
@@ -187,10 +190,13 @@ The extension was built with `gufo extension install` and loaded in `gufo serve 
 | `reference_audio` on `/v1/audio/speech` for speech to speech | **not possible**: HTTP 400 (`missing_input`, then `missing_reference_text`); Gufo treats it as voice cloning |
 
 Beam search through Gufo (`SEAMLESS_M4T_NUM_BEAMS=5`): HTTP 200, same texts as the
-verified CLI (e.g. en→es "Hola, es una prueba corta del codificador de voz ...").
+verified CLI (e.g. en→es "Hola, es una prueba corta del codificador de voz ..."). A Q8_0
+GGUF served through Gufo also works (HTTP 200, same transcript as F16 on the test clip,
+RSS 2.3 GiB after requests against 3.5 GiB with F16).
 
 Standalone `tools/seamless_server` (speech to speech, GPU): WAV body and multipart
-upload both work; `beams=5` works; `language=xx` and a non-WAV body return clear errors; the translated
+upload both work; `beams=5` works; a 41.5 s audio (six clips joined) is chunked and
+returns 22.4 s of speech whose back-translation reproduces the content in 4.8 s total; `language=xx` and a non-WAV body return clear errors; the translated
 WAVs transcribed back to the expected text.
 
 ### Benchmarks
@@ -230,28 +236,36 @@ For comparison, the previous version (host-expanded weights, GPU products only) 
 672 ms warm for the 5.1 s clip and 3.6 s for the 62.6 s clip with its text collapsed to
 one sentence (no chunking).
 
-**Beam search (`SEAMLESS_M4T_NUM_BEAMS=5`, GPU), 5.1 s clip:** 1.7 s total warm
-(decoder 1.65 s for 23 tokens, ~71 ms/token vs ~13 ms greedy) because each beam runs its
-own decoder step. Batching the beams into one pass over the weights is the obvious next
-optimization.
+**Beam search (`SEAMLESS_M4T_NUM_BEAMS=5`, GPU), 5.1 s clip, 29 tokens:** 0.94 s total
+warm over HTTP (decoder 0.81 s, ~28 ms/token vs ~13 ms greedy). The first version ran each
+beam as its own decoder step and took 1.7 s (decoder 1.65 s, ~71 ms/token); batching the
+beams in one pass over the weights (`GemvHalfB`), reordering their KV caches with one
+gather kernel per layer and doing log-softmax + top-K on the device brought it to ~2×
+greedy. The remaining cost is mostly the top-K kernel (one block per beam) and the
+cache reordering.
 
 **Speech to speech (`seamless_server`, GPU), 6.3 s input → Spanish, 290 units:**
 
 | Run | Encoder | Decoder | T2U | Vocoder | Wall (HTTP) |
 |---|---|---|---|---|---|
-| first | 554 ms | 491 ms | 262 ms | 120 ms | 1.4 s |
-| warm | 91 ms | 374 ms | 214 ms | 113 ms | **0.8 s** |
+| first | 479 ms | 570 ms | 144 ms | 122 ms | 1.3 s |
+| warm | 96 ms | 376 ms | 110 ms | 116 ms | **0.70 s** |
+| warm, 5 beams | 96 ms | 838 ms | 118 ms | 120 ms | 1.2 s |
 
-Before the GPU vocoder and the resident encoder the warm run was 1.8 s (encoder 326 ms,
-vocoder 874 ms). The vocoder runs entirely on the device: direct convolutions for the
-narrow layers and im2col + hipBLAS for the wide ones, LeakyReLU, residual sums and tanh
-fused into the kernels. Its output matches the CPU vocoder to the tolerances above. The
-remaining time is the text decoder and T2U (the latter still uses the generic path).
+History of the warm run: 1.8 s (encoder 326 ms, vocoder 874 ms) → 0.8 s with the
+resident encoder and vocoder → 0.70 s. T2U went from ~210 ms to ~110 ms by moving its
+decoder (6 post-LN layers with 7-tap convolutions) to the GPU (fp32 products, so the
+units stay identical) and by running the teacher-forced text-decoder pass that feeds it
+(`DecoderPrefill`: all tokens at once, cross K/V computed on the device) on the GPU as
+well; that pass dropped from ~125 ms to ~40 ms.
 
-**Load and memory** (Gufo log, F16 GGUF). Model load 172 ms (2.7 s before), RSS 585 MiB
-right after loading and ~3.5 GB after serving requests (memory-mapped weights are
-counted as they are touched and can be evicted), against 13.5 GB RSS before the weights
-stopped being expanded to float32 on the host. Device memory was not measured
+Chunked long audio (`seamless_server`, GPU): 41.5 s in → 22.4 s of speech out in 4.8 s.
+
+**Load and memory** (Gufo log). Model load 172–347 ms (2.7 s before), RSS ~585 MiB
+right after loading. Peak RSS of the CLI for one speech-to-text request with lazy weights
+(default) against `SEAMLESS_M4T_LAZY_WEIGHTS=0`: F16 GGUF 3.6 GB vs 13.7 GB, Q8_0 GGUF
+2.3 GB vs 11.8 GB (memory-mapped weights are counted as they are touched and can be
+evicted). Device memory was not measured
 separately: the figure the log reports includes other processes.
 
 **How the GPU path works.** The speech encoder, the text decoder and the vocoder are
@@ -259,12 +273,17 @@ resident on the device. Weights are the F16 tensors of the GGUF uploaded once as
 are (hipBLAS runs in fp32 for the text layers after converting a layer at a time, and
 in fp16 with fp32 accumulation for the speech encoder). The decoder keeps its KV cache
 and runs a whole step on one queue, returning only the token id (or the logits for beam
-search). Still on the CPU: fbank, the tokenizer, T2U, embeddings and beam bookkeeping.
+search). Also on the device: the T2U decoder, the batched prefill pass for T2U and the
+Q8_0 → fp16 dequantization. Still on the CPU: fbank (1.5 ms for 5 s, 27 ms for 62 s, so
+not worth moving), the tokenizer, the T2U encoder and duration predictor, embeddings and
+beam bookkeeping.
 
 ### Not covered / caveats
 
 * Only the F16 GGUF was checked end to end; Q8_0 was checked on the speech encoder only,
   and Q8_0/F32 GGUFs do not get the lazy-weight memory savings.
+* Q8_0 GGUFs were checked for consistency (lazy upload gives the same tokens as the eager
+  fp32 expansion, and works through Gufo) but not against the HF reference, which is F32.
 * Beam search was verified on 11 cases (4 of which differ from greedy output in HF) with
   transformers 5.27.1; other versions changed this algorithm before, so a transformers
   upgrade may require regenerating the data.
@@ -306,12 +325,12 @@ compiled in; otherwise `src/gpu_stub.cpp` is used and everything runs on the CPU
 
 ## Next
 
-1. Batch the beams of beam search into one GEMV/GEMM pass over the decoder weights
-   (today 5 beams cost ~5× greedy per token).
-2. Move T2U and the speech-encoder convolution/fbank stages to the GPU; use fp16 in the
-   attention kernel (it dominates long inputs).
-3. Lazy fp16 upload for Q8_0 GGUFs (dequantize to fp16 on upload) so they also skip the
-   host fp32 expansion.
-4. Evaluate chunking with a real long recording (WER) and tune the default chunk length;
-   chunk speech to speech too.
-5. Per-request beam count through Gufo once its API allows extension-specific options.
+1. Use fp16 (packed math) inside the speech-encoder attention kernel; it dominates long
+   inputs (not attempted: it needs a numerical study against the fp32 reference).
+2. Move the T2U encoder and duration predictor to the GPU, and faster beam top-K
+   (several blocks per beam).
+3. Evaluate chunking with a real long recording (WER) and tune the default chunk length;
+   no such recording was available offline for this work.
+4. Per-request beam count through Gufo: not possible today, its API has no
+   extension-specific options. Beams are set with `SEAMLESS_M4T_NUM_BEAMS` or, in
+   `seamless_server`, with `beams=`.

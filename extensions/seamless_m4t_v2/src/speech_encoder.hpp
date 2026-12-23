@@ -25,6 +25,7 @@ struct Tensor {
   // dejar `data` vacio y devolver el puntero fp16 crudo (mmap) en `h16`.
   bool allow_raw = false;
   const std::uint16_t* h16 = nullptr;
+  const std::uint8_t* q8 = nullptr;  // Q8_0 crudo (bloques de 34 bytes)
   std::size_t raw_elements = 0;
 };
 

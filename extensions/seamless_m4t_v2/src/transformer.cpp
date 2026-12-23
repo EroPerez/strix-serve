@@ -40,6 +40,10 @@ void WeightLoader::Lin(const std::string& p, int out, int in, bool bias,
       t->elements == n && UseLazyWeights()) {
     l->h16 = reinterpret_cast<const std::uint16_t*>(t->data);
     params_ += n;
+  } else if (t != nullptr && t->type == static_cast<std::uint32_t>(GgufType::kQ8_0) &&
+             t->elements == n && in % 32 == 0 && UseLazyWeights()) {
+    l->q8 = t->data;
+    params_ += n;
   } else {
     Fetch(p + ".weight", n, &l->w);
   }

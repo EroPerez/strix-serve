@@ -4,6 +4,7 @@
 // float32. Los pesos de las capas lineales son [salida, entrada] (como torch).
 #pragma once
 
+#include "gpu.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -48,9 +49,13 @@ struct Linear {
   std::vector<float> b;  // [out] o vacio
   int out = 0, in = 0;
   const std::uint16_t* h16 = nullptr;
+  const std::uint8_t* q8 = nullptr;  // Q8_0 crudo (mmap); igual que h16 pero cuantizado
+  bool Lazy() const { return h16 != nullptr || q8 != nullptr; }
+  gpu::Weight AsGpu() const { return gpu::Weight{Lazy() ? nullptr : w.data(), h16, q8}; }
 
-  // Pesos float32 del host (los crea a partir de h16 la primera vez).
+  // Pesos float32 del host (los crea a partir de h16/q8 la primera vez).
   const float* Host() const;
+  float LazyAt(std::size_t i) const;  // elemento i del peso perezoso (h16 o q8)
   // Fila r como float32: puntero al host o, si el peso es perezoso, `tmp`
   // rellenado con la conversion (tmp: `in` valores).
   const float* Row(int r, float* tmp) const;

@@ -136,14 +136,22 @@ bool UseLazyWeights() {
   return v;
 }
 
+float Linear::LazyAt(std::size_t i) const {
+  if (h16 != nullptr) return HalfToFloat(h16[i]);
+  const std::uint8_t* blk = q8 + (i / 32) * 34;
+  std::uint16_t hs;
+  std::memcpy(&hs, blk, 2);
+  return HalfToFloat(hs) * static_cast<float>(static_cast<std::int8_t>(blk[2 + i % 32]));
+}
+
 const float* Linear::Host() const {
-  if (w.empty() && h16 != nullptr) {
+  if (w.empty() && Lazy()) {
     static std::mutex mu;
     std::lock_guard<std::mutex> lock(mu);
     if (w.empty()) {
       std::vector<float> tmp(static_cast<std::size_t>(out) * in);
       ParallelFor(static_cast<std::int64_t>(tmp.size()), [&](std::int64_t b, std::int64_t e) {
-        for (std::int64_t i = b; i < e; ++i) tmp[i] = HalfToFloat(h16[i]);
+        for (std::int64_t i = b; i < e; ++i) tmp[i] = LazyAt(static_cast<std::size_t>(i));
       });
       w = std::move(tmp);
     }
@@ -152,9 +160,9 @@ const float* Linear::Host() const {
 }
 
 const float* Linear::Row(int r, float* tmp) const {
-  if (!w.empty() || h16 == nullptr) return w.data() + static_cast<std::size_t>(r) * in;
-  const std::uint16_t* src = h16 + static_cast<std::size_t>(r) * in;
-  for (int i = 0; i < in; ++i) tmp[i] = HalfToFloat(src[i]);
+  if (!w.empty() || !Lazy()) return w.data() + static_cast<std::size_t>(r) * in;
+  const std::size_t base = static_cast<std::size_t>(r) * in;
+  for (int i = 0; i < in; ++i) tmp[i] = LazyAt(base + i);
   return tmp;
 }
 
@@ -163,7 +171,7 @@ void Forward(const float* x, int rows, const Linear& l, float* y) {
   const float* bias = l.b.empty() ? nullptr : l.b.data();
   // GPU para trabajos grandes; los pequenos se quedan en la CPU.
   if (l.out >= 16 && static_cast<long long>(rows) * l.out * l.in >= (1ll << 20) &&
-      gpu::Enabled() && gpu::Linear(x, rows, gpu::Weight{l.h16 != nullptr ? nullptr : l.w.data(), l.h16}, bias, l.out, l.in, y))
+      gpu::Enabled() && gpu::Linear(x, rows, l.AsGpu(), bias, l.out, l.in, y))
     return;
   if (rows == 1) {  // decodificacion: producto matriz-vector sin relleno
     ParallelFor(l.out / 4 + 1, [&](std::int64_t b, std::int64_t e) {

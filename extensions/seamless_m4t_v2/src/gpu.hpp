@@ -22,7 +22,9 @@ std::string DeviceName();
 // GGUF). La GPU lo sube una vez y lo reutiliza por su direccion.
 struct Weight {
   const float* f32 = nullptr;
-  const std::uint16_t* h16 = nullptr;
+  const std::uint16_t* h16 = nullptr;   // fp16 crudo del GGUF
+  const std::uint8_t* q8 = nullptr;     // Q8_0 crudo del GGUF (bloques de 34 bytes)
+  bool half() const { return h16 != nullptr || q8 != nullptr; }
 };
 
 // y[rows, out] = x[rows, in] * w^T + bias (bias puede ser nulo). Punteros del
@@ -48,6 +50,8 @@ struct DecoderLayerRef {
   Weight cqw; const float* cqb; Weight cow; const float* cob;
   const float *ffn_ln_g, *ffn_ln_b;
   Weight fc1w; const float* fc1b; Weight fc2w; const float* fc2b;
+  Weight ckw; const float* ckb = nullptr;   // K/V de la atencion cruzada (solo DecoderPrefill)
+  Weight cvw; const float* cvb = nullptr;
 };
 struct DecoderRef {
   int layers = 0, hidden = 1024, heads = 16, ffn = 8192, vocab = 0;
@@ -140,6 +144,42 @@ struct SpeechEncRef {
 // features: [T, feature_dim] -> out [frames, hidden]. false -> usar la CPU.
 bool RunSpeechEncoder(const SpeechEncRef& ref, const float* features, int T,
                       std::vector<float>* out, int* out_frames);
+
+// Todos los haces de la busqueda en un paso (los pesos se leen una vez).
+class BatchDecodeSession {
+public:
+  virtual ~BatchDecodeSession() = default;
+  // tokens[B]: token de cada haz en la posicion `pos`; parent[B] (o nulo en el
+  // primer paso): de que haz anterior hereda cada uno su cache. Devuelve los
+  // log-softmax en la GPU y, por haz, las K mayores (log-prob, id), ordenadas
+  // (empates: indice menor). lp/id se redimensionan a B * K.
+  virtual bool Step(const int* tokens, const int* parent, int pos, int K,
+                    std::vector<float>* lp, std::vector<int>* id) = 0;
+};
+std::unique_ptr<BatchDecodeSession> CreateBatchSession(
+    const DecoderRef& ref, int S, int capacity, int B, const std::vector<const float*>& ck,
+    const std::vector<const float*>& cv);
+
+// ---- Decodificador T2U residente (capas post-LN con atencion y convoluciones) ---
+struct T2uLayerRef {
+  EncAttn sa;
+  const float *sa_g = nullptr, *sa_b = nullptr;   // layer norm tras la atencion
+  EncLin conv1, conv2;                            // [H, 7 * H], indice ci * 7 + k
+  const float *cn_g = nullptr, *cn_b = nullptr;   // layer norm tras la convolucion
+};
+struct T2uRef {
+  std::vector<T2uLayerRef> layers;
+  const float *ln_g = nullptr, *ln_b = nullptr;   // layer norm final
+  EncLin lm;                                      // [vocab, H] sin sesgo
+  int hidden = 0, heads = 0, vocab = 0;
+};
+// h0 [T, H]: estados tras duracion y posiciones. Devuelve el argmax por fila.
+bool RunT2uDecoder(const T2uRef& r, const float* h0, int T, std::vector<int>* units);
+
+// Pasada del decodificador sobre N tokens a la vez (forzado, atencion causal),
+// con K/V cruzados del host. Devuelve [N, hidden] tras el layer norm final.
+bool DecoderPrefill(const DecoderRef& ref, int S, const float* enc, const int* tokens, int N,
+                    std::vector<float>* hidden);
 
 // `count` sesiones que comparten los K/V cruzados (una por haz). Vacio si falla.
 std::vector<std::unique_ptr<DecodeSession>> CreateBeamSessions(

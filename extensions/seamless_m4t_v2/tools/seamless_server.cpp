@@ -133,11 +133,9 @@ bool ReadRequest(int fd, Request* r) {
 
 void Send(int fd, int code, const char* status, const std::string& type, const std::string& body,
           const std::string& extra = "") {
-  char head[512];
-  int n = std::snprintf(head, sizeof head,
-                        "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n%sConnection: close\r\n\r\n",
-                        code, status, type.c_str(), body.size(), extra.c_str());
-  std::string out(head, static_cast<std::size_t>(n));
+  std::string out = "HTTP/1.1 " + std::to_string(code) + " " + status + "\r\nContent-Type: " + type +
+                    "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n" + extra +
+                    "Connection: close\r\n\r\n";
   out += body;
   for (std::size_t off = 0; off < out.size();) {
     ssize_t w = ::send(fd, out.data() + off, out.size() - off, MSG_NOSIGNAL);
@@ -286,8 +284,8 @@ void Handle(int fd, seamless::SeamlessModel& model) {
   if (!Part(r, "file", &wav_bytes)) wav_bytes = r.body;
   std::vector<float> pcm; std::string err;
   if (!DecodeWav(wav_bytes, &pcm, &err)) { Error(fd, 400, "Bad Request", err); return; }
-  if (pcm.size() > (s2tt ? 3600u : 300u) * 16000) {
-    Error(fd, 400, "Bad Request", s2tt ? "audio longer than 3600 s" : "audio longer than 300 s");
+  if (pcm.size() > 3600u * 16000) {
+    Error(fd, 400, "Bad Request", "audio longer than 3600 s");
     return;
   }
   if (!Param(r, "beams").empty()) model.set_num_beams(std::atoi(Param(r, "beams").c_str()));

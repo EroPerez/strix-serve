@@ -43,10 +43,9 @@
 
 static const char *HERE, *ENV_FILE, *STATE, *MODELS, *UNITS, *EXTRA, *CTXFILE,
                  *CHATFILE, *LANFILE, *ENGINEFILE, *HALOMODEL, *COMPS,
-                 *NPUFILE, *PROFILEFILE, *SERVEDFILE, *PORTFILE;
+                 *NPUFILE, *PROFILEFILE, *SERVEDFILE, *PORTFILE, *MODFILE;
 /* raiz de instalacion (~/.strix-serve) y carpetas por motor */
 static const char *ROOT, *GUFO_DIR, *HALO_DIR, *EXTDIR; /* EXTDIR: extensiones de gufo instaladas */
-static const char *current_modality = NULL; /* modalidad actual para gufo serve */
 static const char *GUFO_IMG = "ghcr.io/gufo-org/toolboxes/gufo-runtime:latest";
 /* --dry-run: destino alternativo de las unidades; NULL = escribir en UNITS */
 static const char *DRY = NULL;
@@ -471,12 +470,15 @@ static char *halo_served(void) {
   }
 }
 
+static const char *main_modality(long *ctx); /* definiciones mas abajo */
+static char *public_name(const char *m, const char *mod);
+
 /* nombre que LiteLLM publica para el modelo principal */
 static char *api_model(void) {
   if (engine_is_halogen()) return halo_served();
   {
     char *m = model();
-    char *r = xasprintf("gufo/%s", m);
+    char *r = public_name(m, main_modality(NULL));
     free(m);
     return r;
   }
@@ -537,73 +539,190 @@ static void set_comp(const char *name, int on) {
   free(b.s);
 }
 
-static int is_extra(const char *m) {
-  char **lines;
-  int n = 0, i, found = 0;
-  lines = read_lines(EXTRA, &n);
-  for (i = 0; i < n && !found; i++)
-    if (strncmp(lines[i], m, strlen(m)) == 0 &&
-        (lines[i][strlen(m)] == 0 || lines[i][strlen(m)] == ' ' ||
-         lines[i][strlen(m)] == '\t'))
-      found = 1;
+/* ---- instancias de Gufo y su modalidad ----
+ * `extra` tiene una linea por instancia adicional: "<id> <ctx> [modalidad]".
+ * Sin modalidad es llm (el formato de siempre, que se sigue escribiendo igual).
+ * Un mismo modelo puede estar varias veces con modalidades distintas, asi que
+ * la clave de una instancia es el par (id, modalidad). */
+
+static const char *const GUFO_MODALITIES[] = {
+  "llm", "embedding", "rerank", "asr", "tts", "image", "audio", "video",
+  "decision", NULL
+};
+
+typedef struct {
+  char *id;
+  long ctx;         /* 0 = el que traiga gufo por defecto (solo asr/tts) */
+  const char *mod;  /* una de GUFO_MODALITIES */
+} Inst;
+
+static const char *modality_of(const char *s) { /* NULL si no es modalidad */
+  int i;
+  for (i = 0; s && GUFO_MODALITIES[i]; i++)
+    if (!strcmp(GUFO_MODALITIES[i], s)) return GUFO_MODALITIES[i];
+  return NULL;
+}
+
+static int is_llm(const char *mod) { return !strcmp(mod, "llm"); }
+
+/* asr y tts: contexto propio (por fragmento de audio), no el de un LLM */
+static int is_speech(const char *mod) {
+  return !strcmp(mod, "asr") || !strcmp(mod, "tts");
+}
+
+static Inst *read_extras(int *count) {
+  int n = 0, i;
+  char **lines = read_lines(EXTRA, &n);
+  Inst *out = calloc((size_t)n + 1, sizeof *out);
+  if (!out) die("memoria agotada");
+  for (i = 0; i < n; i++) {
+    char *id = strtok(lines[i], " \t\r");
+    char *ctx = strtok(NULL, " \t\r");
+    const char *mod = modality_of(strtok(NULL, " \t\r"));
+    out[i].id = xstrdup(id ? id : "");
+    out[i].ctx = ctx ? atol(ctx) : 0;
+    out[i].mod = mod ? mod : "llm";
+  }
   free_lines(lines, n);
+  *count = n;
+  return out;
+}
+
+static void free_extras(Inst *x, int n) {
+  int i;
+  for (i = 0; i < n; i++) free(x[i].id);
+  free(x);
+}
+
+static void write_extras(const Inst *x, int n) {
+  char *tmp = xasprintf("%s.tmp", EXTRA);
+  Buf b;
+  int i;
+  buf_init(&b);
+  for (i = 0; i < n; i++)
+    buf_add(&b, "%s %ld%s%s\n", x[i].id, x[i].ctx, is_llm(x[i].mod) ? "" : " ",
+            is_llm(x[i].mod) ? "" : x[i].mod);
+  write_file(tmp, b.s ? b.s : "");
+  rename(tmp, EXTRA);
+  free(tmp);
+  free(b.s);
+}
+
+static void append_extra(const char *id, long ctx, const char *mod) {
+  int n = 0;
+  Inst *x = read_extras(&n);
+  x = realloc(x, (size_t)(n + 1) * sizeof *x);
+  if (!x) die("memoria agotada");
+  x[n].id = xstrdup(id);
+  x[n].ctx = ctx;
+  x[n].mod = mod;
+  write_extras(x, n + 1);
+  free_extras(x, n + 1);
+}
+
+/* posicion de la instancia en `extra`, o -1; mod NULL = cualquiera */
+static int extra_index(const char *id, const char *mod) {
+  int n = 0, i, found = -1;
+  Inst *x = read_extras(&n);
+  for (i = 0; i < n && found < 0; i++)
+    if (!strcmp(x[i].id, id) && (!mod || !strcmp(x[i].mod, mod))) found = i;
+  free_extras(x, n);
   return found;
 }
 
-static char *slug(const char *m) { /* id -> nombre de unidad systemd */
+static int is_extra(const char *id, const char *mod) {
+  return extra_index(id, mod) >= 0;
+}
+
+/* id + modalidad -> unidad systemd: stack-gufo-<id>, o stack-gufo-<id>-asr */
+static char *slug(const char *m, const char *mod) {
   Buf b;
   size_t i;
   buf_init(&b);
   buf_add(&b, "stack-gufo-");
   for (i = 0; m[i]; i++)
     buf_add(&b, "%c", isalnum((unsigned char)m[i]) ? m[i] : '-');
-  return b.s ? b.s : xstrdup("stack-gufo-");
+  if (!is_llm(mod)) buf_add(&b, "-%s", mod);
+  return b.s;
 }
 
-static void drop_extra(const char *m) {
-  char *u = slug(m);
+/* nombre en la API: gufo/<id>, o gufo/<id>-asr si no es un LLM */
+static char *public_name(const char *m, const char *mod) {
+  return is_llm(mod) ? xasprintf("gufo/%s", m) : xasprintf("gufo/%s-%s", m, mod);
+}
+
+static int unit_in_use(const char *unit) { /* ¿es de una linea de `extra`? */
+  int n = 0, i, found = 0;
+  Inst *x = read_extras(&n);
+  for (i = 0; i < n && !found; i++) {
+    char *u = slug(x[i].id, x[i].mod);
+    found = !strcmp(u, unit);
+    free(u);
+  }
+  free_extras(x, n);
+  return found;
+}
+
+static void drop_extra(const char *m, const char *mod) {
+  char *u = slug(m, mod);
   char *path = xasprintf("%s/%s.container", UNITS, u);
-  char **lines;
-  int n = 0, i;
-  Buf b;
+  int n = 0, i, k = 0;
+  Inst *x;
   run("systemctl --user stop %s >/dev/null 2>&1 || true", u);
   unlink(path);
   free(path);
-  lines = read_lines(EXTRA, &n);
-  if (!lines) { free(u); return; }
-  buf_init(&b);
-  for (i = 0; i < n; i++) {
-    if (strncmp(lines[i], m, strlen(m)) == 0 &&
-        (lines[i][strlen(m)] == 0 || lines[i][strlen(m)] == ' ' ||
-         lines[i][strlen(m)] == '\t'))
-      continue;
-    buf_add(&b, "%s\n", lines[i]);
-  }
-  free_lines(lines, n);
-  {
-    char *tmp = xasprintf("%s.tmp", EXTRA);
-    write_file(tmp, b.s ? b.s : "");
-    rename(tmp, EXTRA);
-    free(tmp);
-  }
   free(u);
+  x = read_extras(&n);
+  for (i = 0; i < n; i++) {
+    if (!strcmp(x[i].id, m) && !strcmp(x[i].mod, mod)) free(x[i].id);
+    else x[k++] = x[i];
+  }
+  if (k != n) write_extras(x, k);
+  free_extras(x, k);
+}
+
+static void extras_systemctl(const char *verb) {
+  int n = 0, i;
+  Inst *x = read_extras(&n);
+  for (i = 0; i < n; i++) {
+    char *u = slug(x[i].id, x[i].mod);
+    run("systemctl --user %s %s >/dev/null 2>&1 || true", verb, u);
+    free(u);
+  }
+  free_extras(x, n);
+}
+
+static void drop_all_extras(void) {
+  int n = 0, i;
+  Inst *x = read_extras(&n);
+  for (i = 0; i < n; i++) drop_extra(x[i].id, x[i].mod);
+  free_extras(x, n);
 }
 
 /* puerto local de una instancia adicional segun su orden (8081, 8082, ...) */
-static int port_of(const char *m) {
-  char **lines;
-  int n = 0, i, port = 0;
-  lines = read_lines(EXTRA, &n);
-  for (i = 0; i < n; i++) {
-    if (strncmp(lines[i], m, strlen(m)) == 0 &&
-        (lines[i][strlen(m)] == 0 || lines[i][strlen(m)] == ' ' ||
-         lines[i][strlen(m)] == '\t')) {
-      port = bind_port() + i + 1;
-      break;
-    }
-  }
-  free_lines(lines, n);
-  return port;
+static int port_of(const char *m, const char *mod) {
+  int i = extra_index(m, mod);
+  return i < 0 ? 0 : bind_port() + i + 1;
+}
+
+/* modalidad del modelo principal, en `modality`: "<modalidad> [ctx]". Sin
+ * archivo es llm. El contexto solo se guarda ahi para asr/tts. */
+static const char *main_modality(long *ctx) {
+  char *s = read_file(MODFILE), *t;
+  const char *mod = s ? modality_of(strtok(s, " \t\r\n")) : NULL;
+  t = mod ? strtok(NULL, " \t\r\n") : NULL;
+  if (ctx) *ctx = t ? atol(t) : 0;
+  free(s);
+  return mod ? mod : "llm";
+}
+
+static void set_main_modality(const char *mod, long ctx) {
+  char *s;
+  if (is_llm(mod)) { unlink(MODFILE); return; }
+  s = is_speech(mod) && ctx > 0 ? xasprintf("%s %ld\n", mod, ctx)
+                                : xasprintf("%s\n", mod);
+  write_file(MODFILE, s);
+  free(s);
 }
 
 static char *ctx_of(const char *m) { /* contexto recordado; CONTEXT o 262144 */
@@ -789,11 +908,13 @@ static char *find_gguf(const char *dir, int mode) {
 }
 
 /* valor de --model: el id si gufo lo registra, o la ruta al gguf si es propio */
-static char *weights_of(const char *m) {
+static char *weights_of(const char *m, const char *mod) {
   char *dir = xasprintf("%s/%s", MODELS, m);
   char *f;
   if (is_gufo_model(m)) { free(dir); return xstrdup(m); }
   f = find_gguf(dir, 0);
+  /* asr y tts admiten la carpeta del modelo (Qwen3-ASR/TTS van en safetensors) */
+  if (!f && is_speech(mod)) { free(dir); return xasprintf("/models/%s", m); }
   if (!f) die("no hay ningun .gguf de pesos en %s (modelo propio)", dir);
   {
     char *r = xasprintf("/models/%s/%s", m, f);
@@ -978,35 +1099,39 @@ static char *engine_option(const char *engine, const char *key) {
 }
 
 /* genera la unidad de una instancia de Gufo; names es NULL-terminado */
-static void gufo_unit(const char *m, const char *unit, int port, long ctx,
-                      const char *const *names) {
+static void gufo_unit(const char *m, const char *mod, const char *unit, int port,
+                      long ctx, const char *const *names) {
   char *dir = xasprintf("%s/%s", MODELS, m);
-  char *w = weights_of(m);
+  char *w = weights_of(m, mod);
   char *draft = NULL, *mm = NULL, *ap;
   char *crb = engine_option("gufo", "CACHE_RAM_BYTES");
   char *nodraft = engine_option("gufo", "NO_DRAFT");
   char *path = unit_path(unit);
   Buf b, args;
-  int i, n = 0, has_extras = 0, has_auto;
+  int i, n = 0, llms = 0, has_auto;
   if (!is_dir(dir)) die("el modelo '%s' no existe en %s", m, MODELS);
   while (names && names[n]) n++;
   if (n == 0) die("gufo_unit sin nombres");
   {
-    char **lines;
+    /* asr/tts no usan cache de prompts: no cuentan para repartirla, y asi
+     * anadir una no cambia (ni reinicia) la unidad del LLM */
     int cnt = 0;
-    lines = read_lines(EXTRA, &cnt);
-    free_lines(lines, cnt);
-    has_extras = cnt > 0;
+    Inst *x = read_extras(&cnt);
+    llms = is_llm(main_modality(NULL));
+    for (i = 0; i < cnt; i++) llms += is_llm(x[i].mod);
+    free_extras(x, cnt);
   }
   buf_init(&args);
-  buf_add(&args, "gufo serve --host 0.0.0.0 --port 8080 %s --model %s --context %ld", 
-          current_modality ? current_modality : "llm", w, ctx);
+  buf_add(&args, "gufo serve --host 0.0.0.0 --port 8080 %s --model %s", mod, w);
+  /* en asr/tts el contexto es por fragmento de audio: sin uno explicito manda
+   * el de gufo, no los 256k de un LLM */
+  if (!is_speech(mod) || ctx > 0) buf_add(&args, " --context %ld", ctx);
   for (i = 0; i < n; i++)
     buf_add(&args, " --served-model-name %s", names[i]);
-  /* con varias instancias, limitar la cache en RAM de cada una */
-  if (has_extras) buf_add(&args, " --cache-ram-bytes %s",
+  /* con varios LLM, limitar la cache en RAM de cada uno */
+  if (is_llm(mod) && llms > 1) buf_add(&args, " --cache-ram-bytes %s",
                           crb && *crb ? crb : "4294967296");
-  if (!nodraft || !*nodraft) {
+  if (is_llm(mod) && (!nodraft || !*nodraft)) {
     draft = find_gguf(dir, 1);
     if (draft)
       buf_add(&args, " --speculative dflash2 --dflash-model /models/%s/%s", m, draft);
@@ -1127,20 +1252,38 @@ static void halogen_unit(long ctx_force) {
   free(b.s);
 }
 
-static void litellm_entry(Buf *b, const char *public_name, const char *contenedor,
-                          int cport) {
+static void litellm_entry(Buf *b, const char *name, const char *contenedor,
+                          int cport, const char *mod) {
   buf_add(b,
     "  - model_name: %s\n"
     "    litellm_params:\n"
     "      model: openai/%s\n"
     "      api_base: http://%s:%d/v1\n"
     "      api_key: none\n",
-    public_name, public_name, contenedor, cport);
+    name, name, contenedor, cport);
+  /* sin `mode`, LiteLLM comprobaria la salud con un chat */
+  if (is_speech(mod))
+    buf_add(b, "    model_info:\n      mode: %s\n",
+            !strcmp(mod, "asr") ? "audio_transcription" : "audio_speech");
+}
+
+/* contenedor que atiende una modalidad: el principal si es la suya, si no la
+ * primera instancia adicional que la sirva, y si no hay, el principal */
+static char *host_for(const char *mod) {
+  char *r = NULL;
+  int n = 0, i;
+  Inst *x;
+  if (!strcmp(main_modality(NULL), mod)) return xstrdup("stack-gufo");
+  x = read_extras(&n);
+  for (i = 0; i < n && !r; i++)
+    if (!strcmp(x[i].mod, mod)) r = slug(x[i].id, mod);
+  free_extras(x, n);
+  return r ? r : xstrdup("stack-gufo");
 }
 
 static void litellm_config(void) {
   char *m = model();
-  char **lines;
+  Inst *x;
   int n = 0, i;
   Buf b;
   int halogen = engine_is_halogen();
@@ -1152,27 +1295,27 @@ static void litellm_config(void) {
   if (halogen) {
     char *pub = halo_served();
     /* el servidor de halogen escucha en 8731 dentro del contenedor */
-    litellm_entry(&b, pub, "stack-gufo", 8731);
+    litellm_entry(&b, pub, "stack-gufo", 8731, "llm");
     free(pub);
   } else {
-    char *pub = xasprintf("gufo/%s", m);
-    litellm_entry(&b, pub, "stack-gufo", 8080);
+    const char *mod = main_modality(NULL);
+    char *pub = public_name(m, mod);
+    litellm_entry(&b, pub, "stack-gufo", 8080, mod);
     free(pub);
   }
-  lines = read_lines(EXTRA, &n);
+  x = read_extras(&n);
   for (i = 0; i < n; i++) {
-    char *line = lines[i], *sp = strchr(line, ' '), *id;
-    char *pub;
-    if (sp) *sp = 0;
-    id = line;
-    pub = xasprintf("gufo/%s", id);
-    litellm_entry(&b, pub, slug(id), 8080);
+    char *pub = public_name(x[i].id, x[i].mod);
+    char *u = slug(x[i].id, x[i].mod);
+    litellm_entry(&b, pub, u, 8080, x[i].mod);
     free(pub);
+    free(u);
   }
-  free_lines(lines, n);
+  free_extras(x, n);
   
   /* Agregar pass-through endpoints para Gufo (solo si no es Halogen) */
   if (!halogen) {
+    char *tts = host_for("tts"), *asr = host_for("asr");
     buf_add(&b, "\n# Pass-through endpoints para modalidades de Gufo\n");
     buf_add(&b, "general_settings:\n");
     buf_add(&b, "  master_key: os.environ/LITELLM_MASTER_KEY\n");
@@ -1181,10 +1324,10 @@ static void litellm_config(void) {
     buf_add(&b, "      target: \"http://stack-gufo:8080\"\n");
     buf_add(&b, "      forward_headers: true\n");
     buf_add(&b, "    - path: \"/v1/audio/speech\"\n");
-    buf_add(&b, "      target: \"http://stack-gufo:8080\"\n");
+    buf_add(&b, "      target: \"http://%s:8080/v1/audio/speech\"\n", tts);
     buf_add(&b, "      forward_headers: true\n");
     buf_add(&b, "    - path: \"/v1/audio/transcriptions\"\n");
-    buf_add(&b, "      target: \"http://stack-gufo:8080\"\n");
+    buf_add(&b, "      target: \"http://%s:8080/v1/audio/transcriptions\"\n", asr);
     buf_add(&b, "      forward_headers: true\n");
     buf_add(&b, "    - path: \"/v1/systemone\"\n");
     buf_add(&b, "      target: \"http://stack-gufo:8080\"\n");
@@ -1195,6 +1338,8 @@ static void litellm_config(void) {
     buf_add(&b, "    - path: \"/v1/rerank\"\n");
     buf_add(&b, "      target: \"http://stack-gufo:8080\"\n");
     buf_add(&b, "      forward_headers: true\n");
+    free(tts);
+    free(asr);
   } else {
     buf_add(&b, "general_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n");
   }
@@ -1344,33 +1489,33 @@ static void write_units(void) {
   } else {
     char *m = model();
     char *ctx = ctx_of(m);
-    char *g1 = xasprintf("gufo/%s", m);
+    long sctx = 0;
+    const char *mod = main_modality(&sctx);
+    char *g1 = public_name(m, mod);
     const char *gn[3];
     gn[0] = g1;
     gn[1] = "local";
     gn[2] = NULL;
-    gufo_unit(m, "stack-gufo", bind_port(), atol(ctx), gn);
+    gufo_unit(m, mod, "stack-gufo", bind_port(),
+              is_speech(mod) ? sctx : atol(ctx), gn);
     free(g1);
     free(ctx);
     free(m);
   }
   {
-    char **lines;
     int n = 0, i;
-    lines = read_lines(EXTRA, &n);
+    Inst *x = read_extras(&n);
     for (i = 0; i < n; i++) {
-      char *line = lines[i], *sp = strchr(line, ' '), *id, *g;
-      long c = 0;
+      char *g = public_name(x[i].id, x[i].mod);
+      char *u = slug(x[i].id, x[i].mod);
       const char *en[2];
-      if (sp) { *sp = 0; c = atol(sp + 1); }
-      id = line;
-      g = xasprintf("gufo/%s", id);
       en[0] = g;
       en[1] = NULL;
-      gufo_unit(id, slug(id), port_of(id), c, en);
+      gufo_unit(x[i].id, x[i].mod, u, bind_port() + i + 1, x[i].ctx, en);
       free(g);
+      free(u);
     }
-    free_lines(lines, n);
+    free_extras(x, n);
   }
   if (run("systemctl --user daemon-reload"))
     die("no se pudo recargar systemd de usuario");
@@ -1398,31 +1543,40 @@ static char *state_of(const char *container) { /* activo | detenido */
   return xstrdup(rc == 0 ? "activo" : "detenido");
 }
 
+static char *ctx_cell(long ctx) { /* 0 = el que traiga gufo */
+  return ctx > 0 ? xasprintf("%ld", ctx) : xstrdup("-");
+}
+
 static void list_running(void) {
   int halogen = engine_is_halogen();
   int port = bind_port();
+  long sctx = 0;
+  const char *mod = halogen ? "llm" : main_modality(&sctx);
   char *m = halogen ? halo_served() : model();
-  char *ctx = halogen ? ctx_of("halogen") : ctx_of(m);
+  char *ctx = halogen ? ctx_of("halogen")
+              : is_speech(mod) ? ctx_cell(sctx) : ctx_of(m);
   char *lip = lan_on() ? lan_ip() : NULL;
-  char **lines;
+  Inst *x;
   int n = 0, i;
+  if (!is_llm(mod)) { /* el LLM principal se sigue mostrando sin prefijo */
+    char *p = public_name(m, mod);
+    free(m);
+    m = p;
+  }
   printf("%-28s %-9s %-9s %-24s %s\n", "MODELO", "ESTADO", "CONTEXTO",
          "LOCAL", "RED LOCAL");
   printf("%-28s %-9s %-9s %-24s %s\n", m, state_of("stack-gufo"), ctx,
          xasprintf("http://127.0.0.1:%d/v1", port), lan_cell(lip, port));
-  lines = read_lines(EXTRA, &n);
+  x = read_extras(&n);
   for (i = 0; i < n && !halogen; i++) {
-    char *line = lines[i], *sp = strchr(line, ' '), *id, *u, *directo;
-    if (sp) *sp = 0;
-    id = line;
-    u = slug(id);
-    directo = xasprintf("http://127.0.0.1:%d/v1", port_of(id));
-    printf("%-28s %-9s %-9s %-24s %s\n", xasprintf("gufo/%s", id), state_of(u),
-           sp ? sp + 1 : "", directo, lan_cell(lip, port_of(id)));
+    char *u = slug(x[i].id, x[i].mod);
+    int p = bind_port() + i + 1;
+    printf("%-28s %-9s %-9s %-24s %s\n", public_name(x[i].id, x[i].mod),
+           state_of(u), ctx_cell(x[i].ctx),
+           xasprintf("http://127.0.0.1:%d/v1", p), lan_cell(lip, p));
     free(u);
-    free(directo);
   }
-  free_lines(lines, n);
+  free_extras(x, n);
   free(lip);
   free(m);
   free(ctx);
@@ -1456,7 +1610,7 @@ static char *litellm_models(void) {
 
 static void check_linked(void) {
   char *name = api_model(); /* gufo/<id>, o el nombre servido por halogen */
-  char **lines;
+  Inst *x;
   int n = 0, i, intento;
   char *got = NULL;
   /* LiteLLM responde liveliness antes de tener la lista de modelos: reintentar */
@@ -1475,17 +1629,16 @@ static void check_linked(void) {
     else printf("  FALTA en LiteLLM: %s\n", name);
     free(pat);
   }
-  lines = read_lines(EXTRA, &n);
+  x = read_extras(&n);
   for (i = 0; i < n; i++) {
-    char *line = lines[i], *sp = strchr(line, ' '), *id, *pat;
-    if (sp) *sp = 0;
-    id = line;
-    pat = xasprintf("\"gufo/%s\"", id);
-    if (contains(got, pat)) printf("  enlazado en LiteLLM: gufo/%s\n", id);
-    else printf("  FALTA en LiteLLM: gufo/%s\n", id);
+    char *pub = public_name(x[i].id, x[i].mod);
+    char *pat = xasprintf("\"%s\"", pub);
+    if (contains(got, pat)) printf("  enlazado en LiteLLM: %s\n", pub);
+    else printf("  FALTA en LiteLLM: %s\n", pub);
+    free(pub);
     free(pat);
   }
-  free_lines(lines, n);
+  free_extras(x, n);
   free(got);
   free(name);
 }
@@ -1569,23 +1722,20 @@ static void metrics_row(const char *label, const char *container, int port) {
 static void cmd_metrics(void) {
   int halogen = engine_is_halogen();
   char *m = halogen ? halo_served() : model();
-  char **lines;
+  Inst *x;
   int n = 0, i;
   printf("%-26s %7s %7s %9s %7s %6s %4s\n",
          "MODELO", "GEN", "MEDIA", "PROMPT", "DRAFT", "KV", "PET");
   metrics_row(m, "stack-gufo", bind_port());
-  lines = read_lines(EXTRA, &n);
+  x = read_extras(&n);
   for (i = 0; i < n; i++) {
-    char *line = lines[i], *sp = strchr(line, ' '), *id, *u, *label;
-    if (sp) *sp = 0;
-    id = line;
-    u = slug(id);
-    label = xasprintf("gufo/%s", id);
-    metrics_row(label, u, port_of(id));
+    char *u = slug(x[i].id, x[i].mod);
+    char *label = public_name(x[i].id, x[i].mod);
+    metrics_row(label, u, bind_port() + i + 1);
     free(u);
     free(label);
   }
-  free_lines(lines, n);
+  free_extras(x, n);
   free(m);
   printf("GEN/MEDIA/PROMPT en tokens/s (MEDIA desde el arranque); "
          "DRAFT = aceptacion del drafter (DFlash2/lookup); PET = peticiones en curso.\n");
@@ -1593,7 +1743,7 @@ static void cmd_metrics(void) {
 
 /* ------------------------------------------------------------------ comandos */
 
-typedef struct { char *id; long ctx; int set; } Sel;
+typedef struct { char *id; long ctx; int set; const char *mod; } Sel;
 
 /* ----------------------------------------------------------- opciones de up */
 
@@ -1634,6 +1784,7 @@ static void usage_up(void) {
     "  --dry-run         imprime la unidad del motor y no arranca nada\n"
     "  --force, --yes    no pregunta: libera la GPU si hace falta\n"
     "\n"
+    "Voz junto al LLM: <id>:asr y <id>:tts (strix-serve up <llm> <id>:asr).\n"
     "Sin modelo y con el motor en halogen, `up` repite halogen.\n");
 }
 
@@ -1725,17 +1876,15 @@ static void stop_foreign_units(void) {
   while ((e = readdir(d))) {
     char *name = e->d_name;
     size_t l = strlen(name);
-    char *id;
+    char *u;
     if (!has_prefix(name, "stack-gufo-")) continue;
-    if (l < 21 || strcmp(name + l - 10, ".container") != 0) continue;
-    id = xasprintf("%.*s", (int)(l - 21), name + 11);
-    if (id[0] && !is_extra(id)) {
-      char *u = slug(id);
-      printf("Deteniendo instancia ajena: %s\n", id);
-      run("systemctl --user stop %s >/dev/null 2>&1 || true", u);
-      free(u);
+    if (l <= 21 || strcmp(name + l - 10, ".container") != 0) continue;
+    u = xasprintf("%.*s", (int)(l - 10), name);
+    if (!unit_in_use(u)) {
+      printf("Deteniendo instancia ajena: %s\n", u + 11);
+      run("systemctl --user stop '%s' >/dev/null 2>&1 || true", u);
     }
-    free(id);
+    free(u);
   }
   closedir(d);
 }
@@ -1870,30 +2019,27 @@ static int discover_served(void) {
   return ok;
 }
 
-/* pinta lo que `up` haria sin tocar nada: la unidad del motor */
-static void print_dry(const char *what, const char *model_id, long ctx) {
+/* pinta la unidad que se generaria, sin tocar nada; model_id NULL = halogen */
+static void print_dry(const char *model_id, const char *mod, const char *unit,
+                      int port, long ctx) {
   char *path = xasprintf("%s/.unit", HERE);
   char *txt;
   DRY = path;
-  if (!strcmp(what, "halogen")) {
+  if (!model_id) {
     halogen_unit(ctx);
   } else {
-    char *m = model_id ? xstrdup(model_id) : model();
-    char *c = ctx > 0 ? xasprintf("%ld", ctx) : ctx_of(m);
-    char *g1 = xasprintf("gufo/%s", m);
+    char *g1 = public_name(model_id, mod);
     const char *gn[3];
     gn[0] = g1;
-    gn[1] = "local";
+    gn[1] = strcmp(unit, "stack-gufo") ? NULL : "local"; /* solo el principal */
     gn[2] = NULL;
-    gufo_unit(m, "stack-gufo", bind_port(), atol(c), gn);
+    gufo_unit(model_id, mod, unit, port, ctx, gn);
     free(g1);
-    free(c);
-    free(m);
   }
   DRY = NULL;
   txt = read_file(path);
   if (txt) {
-    printf("# %s\n%s", what, txt);
+    printf("# %s\n%s", model_id ? "gufo" : "halogen", txt);
     free(txt);
   }
   unlink(path);
@@ -1959,7 +2105,7 @@ static void cmd_up_halogen(UpOpts *o, int argc, char **argv) {
   }
 
   if (o->dry) {
-    print_dry("halogen", NULL, o->has_ctx ? o->ctx : 0);
+    print_dry(NULL, "llm", "stack-gufo", 0, o->has_ctx ? o->ctx : 0);
     return;
   }
 
@@ -1969,17 +2115,7 @@ static void cmd_up_halogen(UpOpts *o, int argc, char **argv) {
   printf("Motor: halogen (%s)\n", m);
 
   /* las instancias extra de gufo no pueden convivir con halogen */
-  {
-    char **lines;
-    int n = 0, i;
-    lines = read_lines(EXTRA, &n);
-    for (i = 0; i < n; i++) {
-      char *sp = strchr(lines[i], ' ');
-      if (sp) *sp = 0;
-      drop_extra(lines[i]);
-    }
-    free_lines(lines, n);
-  }
+  drop_all_extras();
   init_env();
   stop_foreign_units();
   /* nuestra propia instancia se para ahora: `up` la vuelve a levantar */
@@ -2042,7 +2178,7 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
     for (i = 0; i < nlist; i++) {
       const char *mark = "";
       if (strcmp(list[i], m) == 0) mark = "(principal la ultima vez)";
-      else if (is_extra(list[i])) mark = "(levantado la ultima vez)";
+      else if (is_extra(list[i], NULL)) mark = "(levantado la ultima vez)";
       printf("  %d) %-24s %6s %s\n", i + 1, list[i],
              du_str(xasprintf("%s/%s", MODELS, list[i])), mark);
     }
@@ -2076,6 +2212,7 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
         sel[nsel].id = NULL;
         sel[nsel].ctx = 0;
         sel[nsel].set = 0;
+        sel[nsel].mod = NULL;
         /* numero o nombre */
         if (tok[0] >= '0' && tok[0] <= '9' && strspn(tok, "0123456789") == strlen(tok)) {
           int num = atoi(tok);
@@ -2102,11 +2239,18 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
   } else {
     for (i = 0; i < argc; i++) {
       char *tok = xstrdup(argv[i]), *colon = strchr(tok, ':');
-      char *own = NULL;
-      if (colon) {
+      long own = 0;
+      const char *mod = NULL;
+      /* sufijos en cualquier orden: <id>:128k, <id>:asr, <id>:asr:4k */
+      while (colon) {
+        char *part = colon + 1;
         *colon = 0;
-        own = xasprintf("%ld", parse_ctx(colon + 1));
+        colon = strchr(part, ':');
+        if (colon) *colon = 0;
+        if (modality_of(part)) mod = modality_of(part);
+        else own = parse_ctx(part);
       }
+      if (!mod) mod = modality;
       if (tok[0] >= '0' && tok[0] <= '9' && strspn(tok, "0123456789") == strlen(tok)) {
         int num = atoi(tok);
         char *tmp;
@@ -2122,28 +2266,32 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
         if (!ok) die("'%s' no esta instalado. Prueba: strix-serve install %s", tok, tok);
       }
       {
-        int dup = 0;
         for (j = 0; j < nsel; j++)
-          if (strcmp(sel[j].id, tok) == 0) dup = 1;
-        if (!dup) {
+          if (!strcmp(sel[j].id, tok) && !strcmp(sel[j].mod, mod)) break;
+        if (j == nsel) {
           sel = realloc(sel, (size_t)(nsel + 1) * sizeof *sel);
           sel[nsel].id = tok;
           sel[nsel].ctx = 0;
           sel[nsel].set = 0;
+          sel[nsel].mod = mod;
           nsel++;
         } else free(tok);
-      }
-      if (own) {
-        for (j = 0; j < nsel; j++)
-          if (strcmp(sel[j].id, tok) == 0) { sel[j].ctx = atol(own); sel[j].set = 1; }
-        free(own);
+        if (own) { sel[j].ctx = own; sel[j].set = 1; }
       }
     }
   }
   if (nsel == 0) die("no elegi ningun modelo");
+  for (i = 0; i < nsel; i++)
+    if (!sel[i].mod) sel[i].mod = modality;
   /* contexto de cada uno */
   for (i = 0; i < nsel; i++) {
     if (sel[i].set) continue;
+    /* -c es para los LLM, salvo que se pida la modalidad para todos (--asr) */
+    if (is_speech(sel[i].mod)) {
+      sel[i].ctx = is_speech(modality) ? c : 0;
+      sel[i].set = 1;
+      continue;
+    }
     if (c) { sel[i].ctx = c; sel[i].set = 1; continue; }
     sel[i].ctx = atol(ctx_of(sel[i].id));
     sel[i].set = 1;
@@ -2161,9 +2309,7 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
   for (i = 0; i < nsel; i++) check_ctx(sel[i].id, sel[i].ctx);
 
   if (o->dry) { /* solo imprime lo que haria; no toca nada */
-    current_modality = modality;
-    print_dry("gufo", sel[0].id, sel[0].ctx);
-    current_modality = NULL;
+    print_dry(sel[0].id, sel[0].mod, "stack-gufo", bind_port(), sel[0].ctx);
     return;
   }
 
@@ -2194,17 +2340,7 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
   }
 
   init_env();
-  /* soltar las instancias anteriores */  {
-    char **lines;
-    int n = 0;
-    lines = read_lines(EXTRA, &n);
-    for (i = 0; i < n; i++) {
-      char *sp = strchr(lines[i], ' ');
-      if (sp) *sp = 0;
-      drop_extra(lines[i]);
-    }
-    free_lines(lines, n);
-  }
+  drop_all_extras(); /* soltar las instancias anteriores */
   /* instancias ajenas (gufo-stack) fuera y GPU libre antes de arrancar */
   stop_foreign_units();
   run("systemctl --user stop stack-gufo >/dev/null 2>&1 || true");
@@ -2222,24 +2358,15 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
     write_file(STATE, p);
     free(p);
   }
-  for (i = 0; i < nsel; i++) set_ctx(sel[i].id, sel[i].ctx);
-  for (i = 1; i < nsel; i++) {
-    char *p = xasprintf("%s %ld\n", sel[i].id, sel[i].ctx);
-    FILE *f = fopen(EXTRA, "a");
-    if (!f) die("no puedo escribir %s", EXTRA);
-    fputs(p, f);
-    fclose(f);
-    free(p);
-  }
+  set_main_modality(sel[0].mod, sel[0].ctx);
+  for (i = 0; i < nsel; i++) /* `contexts` es de los LLM: el id puede repetirse */
+    if (!is_speech(sel[i].mod)) set_ctx(sel[i].id, sel[i].ctx);
+  for (i = 1; i < nsel; i++) append_extra(sel[i].id, sel[i].ctx, sel[i].mod);
   /* el motor queda fijado como gufo (y la NPU, apagada) */
   set_engine("gufo");
   set_npu(0);
   if (o->port) set_port(o->port);
-  
-  /* Establecer la modalidad actual antes de generar las unidades */
-  current_modality = modality;
   write_units();
-  current_modality = NULL; /* limpiar después de usar */
   {
     Buf b;
     buf_init(&b);
@@ -2256,33 +2383,23 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
   }
   /* de uno en uno, para saber cual no cabe */
   for (i = 1; i < nsel; i++) {
-    char *u = slug(sel[i].id);
-    int port = port_of(sel[i].id);
+    char *u = slug(sel[i].id, sel[i].mod);
+    int port = port_of(sel[i].id, sel[i].mod);
     char url[64];
     printf("Cargando %s...\n", sel[i].id);
     run("systemctl --user restart %s || true", u);
     snprintf(url, sizeof url, "http://127.0.0.1:%d/ready", port);
     if (!wait_url(url, 600)) {
       fprintf(stderr, "No cargo %s (memoria?); sigo sin el.\n", sel[i].id);
-      drop_extra(sel[i].id);
+      drop_extra(sel[i].id, sel[i].mod);
       failed = 1;
     }
     free(u);
   }
   if (failed) {
-    char **lines;
-    int n = 0;
     write_units();
     if (comp_on("litellm")) run("systemctl --user restart stack-litellm");
-    lines = read_lines(EXTRA, &n);
-    for (i = 0; i < n; i++) {
-      char *sp = strchr(lines[i], ' '), *u;
-      if (sp) *sp = 0;
-      u = slug(lines[i]);
-      run("systemctl --user restart %s", u);
-      free(u);
-    }
-    free_lines(lines, n);
+    extras_systemctl("restart");
   }
   wait_components(want_chat);
   printf("Listo.\n");
@@ -2309,21 +2426,28 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
 
 /* up [modelo...] [-c contexto] [--profile ...]; el motor por defecto es
  * gufo y --halogen (o un perfil que lo diga) cambia a halogen */
+/* argumento de `up` que repite una instancia: <id>, <id>:asr o <id>:asr:<ctx> */
+static char *model_token(const char *id, long ctx, const char *mod) {
+  if (is_llm(mod)) return xstrdup(id);
+  if (is_speech(mod) && ctx > 0) return xasprintf("%s:%s:%ld", id, mod, ctx);
+  return xasprintf("%s:%s", id, mod);
+}
+
 /* el principal de la ultima vez y sus instancias extra, si siguen instalados */
 static char **last_gufo_models(int *n) {
-  char **lines, **out, *m = model();
+  char **out, *m = model();
   int nl = 0, i;
-  lines = read_lines(EXTRA, &nl);
+  long c = 0;
+  const char *mod = main_modality(&c);
+  Inst *x = read_extras(&nl);
   out = calloc((size_t)nl + 2, sizeof *out);
   *n = 0;
-  if (*m && is_dir(xasprintf("%s/%s", MODELS, m))) out[(*n)++] = xstrdup(m);
-  for (i = 0; *n && i < nl; i++) {
-    char *sp = strchr(lines[i], ' ');
-    if (sp) *sp = 0;
-    if (*lines[i] && is_dir(xasprintf("%s/%s", MODELS, lines[i])))
-      out[(*n)++] = xstrdup(lines[i]);
-  }
-  free_lines(lines, nl);
+  if (*m && is_dir(xasprintf("%s/%s", MODELS, m)))
+    out[(*n)++] = model_token(m, c, mod);
+  for (i = 0; *n && i < nl; i++)
+    if (*x[i].id && is_dir(xasprintf("%s/%s", MODELS, x[i].id)))
+      out[(*n)++] = model_token(x[i].id, x[i].ctx, x[i].mod);
+  free_extras(x, nl);
   free(m);
   return out;
 }
@@ -2351,7 +2475,7 @@ static void cmd_up(int argc, char **argv) {
   char **gufo_argv;
   char **pos = calloc((size_t)argc + 1, sizeof *pos);
   int npos = 0;
-  const char *modality = NULL;
+  const char *modality = "llm";
 
   memset(&o, 0, sizeof o);
   o.chat = -1;
@@ -2387,7 +2511,7 @@ static void cmd_up(int argc, char **argv) {
                !strcmp(a, "--embedding") || !strcmp(a, "--rerank") ||
                !strcmp(a, "--decision") || !strcmp(a, "--tts") ||
                !strcmp(a, "--asr")) {
-      modality = a + 2; /* saltar "--" */
+      modality = modality_of(a + 2); /* saltar "--" */
     } else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
       usage_up();
       exit(0);
@@ -2408,9 +2532,9 @@ static void cmd_up(int argc, char **argv) {
   }
   
   /* Si se especifico una modalidad, solo funciona con Gufo */
-  if (modality && o.halogen) {
+  if (!is_llm(modality) && o.halogen) {
     die("las modalidades (--image, --audio, --video, etc.) solo funcionan con Gufo.\n"
-        "Usa: strix-serve up --gufo %s", modality);
+        "Usa: strix-serve up --gufo --%s", modality);
   }
   
   apply_profile(&o);
@@ -2433,6 +2557,8 @@ static void cmd_up(int argc, char **argv) {
 
 static void cmd_use(const char *m) {
   char *old, *path;
+  const char *oldmod;
+  long oldctx = 0;
   if (!m || !*m) die_usage("use", "use <id>");
   if (engine_is_halogen())
     die("'use' cambia el modelo de gufo; ahora el motor es halogen.\n"
@@ -2441,7 +2567,9 @@ static void cmd_use(const char *m) {
   if (!is_dir(path)) die("'%s' no esta instalado. Prueba: strix-serve install %s", m, m);
   free(path);
   old = model();
-  if (is_extra(m)) drop_extra(m);
+  oldmod = main_modality(&oldctx);
+  if (is_extra(m, "llm")) drop_extra(m, "llm");
+  set_main_modality("llm", 0);
   {
     char *p = xasprintf("%s\n", m);
     write_file(STATE, p);
@@ -2460,6 +2588,7 @@ static void cmd_use(const char *m) {
       p = xasprintf("%s\n", old);
       write_file(STATE, p);
       free(p);
+      set_main_modality(oldmod, oldctx);
       write_units();
       restart_stack(1, 1);
       exit(1);
@@ -2495,35 +2624,75 @@ static void reload(void) { /* regenera y reinicia solo lo que cambio */
   free(after);
 }
 
-static void cmd_add(const char *m, const char *ctxarg) {
-  char *ctx, *path, *u;
-  int port;
+static int port_busy(int port); /* seccion doctor */
+
+/* [asr|tts|llm] <id>, con o sin "--": devuelve la modalidad y la quita de argv.
+ * Con un solo argumento es siempre el id. NULL = no se indico. */
+static const char *take_modality(int *argc, char ***argv) {
+  const char *a, *mod;
+  if (*argc < 2) return NULL;
+  a = (*argv)[0];
+  mod = modality_of(has_prefix(a, "--") ? a + 2 : a);
+  if (!mod) return NULL;
+  if (!is_llm(mod) && !is_speech(mod))
+    die("'add' y 'remove' admiten las modalidades llm, asr y tts, no '%s'", mod);
+  (*argc)--;
+  (*argv)++;
+  return mod;
+}
+
+static void cmd_add(int argc, char **argv) {
+  static const char *const USO = "add [asr|tts] <id> [contexto] [--dry-run]";
+  const char *m, *mod;
+  char *path, *u, *pub;
+  int port, n = 0, i, k = 0, dry = 0;
+  Inst *x;
+  long ctx = 0;
   char url[64];
-  if (!m || !*m) die_usage("add", "add <id> [contexto]");
+  for (i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--dry-run")) dry = 1;
+    else argv[k++] = argv[i];
+  }
+  argc = k;
+  mod = take_modality(&argc, &argv);
+  if (!mod) mod = "llm";
+  if (argc < 1 || !*argv[0]) die_usage("add", USO);
+  if (argc > 2) die("sobra '%s'\nuso: strix-serve %s", argv[2], USO);
+  m = argv[0];
+  if (has_prefix(m, "-")) die("opcion desconocida: %s\nuso: strix-serve %s", m, USO);
   if (engine_is_halogen())
     die("con halogen solo hay un motor en la GPU; no se pueden levantar\n"
         "instancias extra. Vuelve a gufo con: strix-serve up --gufo");
   path = xasprintf("%s/%s", MODELS, m);
   if (!is_dir(path)) die("'%s' no esta instalado. Prueba: strix-serve install %s", m, m);
   free(path);
-  if (strcmp(m, model()) == 0) die("'%s' ya es el modelo principal", m);
-  if (is_extra(m)) die("'%s' ya esta levantado", m);
-  if (ctxarg && *ctxarg) ctx = xasprintf("%ld", parse_ctx(ctxarg));
-  else ctx = ctx_of(m);
-  check_ctx(m, atol(ctx));
-  set_ctx(m, atol(ctx));
-  {
-    char *p = xasprintf("%s %s\n", m, ctx);
-    FILE *f = fopen(EXTRA, "a");
-    if (!f) die("no puedo escribir %s", EXTRA);
-    fputs(p, f);
-    fclose(f);
-    free(p);
+  if (!strcmp(m, model()) && !strcmp(mod, main_modality(NULL)))
+    die("'%s' ya es el modelo principal", m);
+  if (is_extra(m, mod)) die("'%s' ya esta levantado%s%s", m,
+                            is_llm(mod) ? "" : " como ", is_llm(mod) ? "" : mod);
+  u = slug(m, mod);
+  /* p. ej. el LLM "x-asr" y "x" como asr darian la misma unidad */
+  if (unit_in_use(u))
+    die("otra instancia ya usa el nombre %s; renombra la carpeta del modelo", u);
+  if (argc > 1) ctx = parse_ctx(argv[1]);
+  else if (!is_speech(mod)) ctx = atol(ctx_of(m));
+  if (!is_speech(mod)) check_ctx(m, ctx);
+  x = read_extras(&n);
+  free_extras(x, n);
+  port = bind_port() + n + 1;
+  if (dry) {
+    print_dry(m, mod, u, port, ctx);
+    return;
   }
+  /* sin esto la unidad no arranca y se agotan los 10 minutos de espera */
+  if (port_busy(port))
+    die("el puerto %d, que le toca a esta instancia, lo ocupa otro programa.\n"
+        "Paralo o mueve el stack: strix-serve up --port <otro>", port);
+  if (!is_speech(mod)) set_ctx(m, ctx);
+  append_extra(m, ctx, mod);
   reload();
-  u = slug(m);
-  port = port_of(m);
-  printf("Cargando %s en una instancia nueva...\n", m);
+  pub = public_name(m, mod);
+  printf("Cargando %s en una instancia nueva...\n", pub);
   run("systemctl --user restart %s || true", u);
   snprintf(url, sizeof url, "http://127.0.0.1:%d/ready", port);
   if (!wait_url(url, 600)) {
@@ -2534,41 +2703,43 @@ static void cmd_add(const char *m, const char *ctxarg) {
       (void)rc;
       free(jc);
     }
-    drop_extra(m);
+    drop_extra(m, mod);
     reload();
     exit(1);
   }
-  printf("Activo: %s  (en LiteLLM/chat como 'gufo/%s'; directo en http://127.0.0.1:%d/v1)\n",
-         m, m, port);
-  free(ctx);
+  printf("Activo: %s  (en LiteLLM%s como '%s'; directo en http://127.0.0.1:%d/v1)\n",
+         m, is_llm(mod) ? "/chat" : "", pub, port);
+  free(pub);
   free(u);
 }
 
-static void cmd_remove(const char *m) {
-  char **lines;
-  int n = 0, i;
-  if (!m || !*m) die_usage("remove", "remove <id>");
-  if (!is_extra(m)) die("'%s' no es una instancia adicional (ver: strix-serve ps)", m);
-  drop_extra(m);
+static void cmd_remove(int argc, char **argv) {
+  const char *m, *mod = take_modality(&argc, &argv);
+  int n = 0, i, hits = 0;
+  Inst *x;
+  if (argc < 1 || !*argv[0]) die_usage("remove", "remove [asr|tts] <id>");
+  m = argv[0];
+  if (!mod) { /* sin modalidad: el LLM si esta, o la unica que haya */
+    x = read_extras(&n);
+    for (i = 0; i < n; i++)
+      if (!strcmp(x[i].id, m)) {
+        hits++;
+        if (!mod || is_llm(x[i].mod)) mod = x[i].mod;
+      }
+    free_extras(x, n);
+    if (hits > 1 && !is_llm(mod))
+      die("'%s' esta levantado con varias modalidades; indica cual:\n"
+          "  strix-serve remove asr|tts %s", m, m);
+  }
+  if (!mod || !is_extra(m, mod))
+    die("'%s' no es una instancia adicional%s%s (ver: strix-serve ps)", m,
+        mod ? " de " : "", mod ? mod : "");
+  drop_extra(m, mod);
   reload();
   /* los puertos se reasignan: reiniciar las que quedan */
-  lines = read_lines(EXTRA, &n);
-  for (i = 0; i < n; i++) {
-    char *sp = strchr(lines[i], ' '), *u;
-    if (sp) *sp = 0;
-    u = slug(lines[i]);
-    run("systemctl --user restart %s", u);
-    free(u);
-  }
-  free_lines(lines, n);
+  extras_systemctl("restart");
   printf("Detenido: %s\n", m);
 }
-
-/* ---------------------------------------------------------------- gufo modalities */
-
-static const char *GUFO_MODALITIES[] = {
-  "llm", "embedding", "rerank", "asr", "tts", "image", "video", "decision", NULL
-};
 
 /* saca la URL trycloudflare de una linea de registro; NULL si no la tiene.
  * (evita filtrar con grep: se recorre el texto y se valida el dominio) */
@@ -2665,18 +2836,8 @@ static void cmd_share(const char *what) {
 }
 
 static void cmd_down(void) {
-  char **lines;
-  int n = 0, i;
   run("podman rm -f stack-tunnel >/dev/null 2>&1 || true");
-  lines = read_lines(EXTRA, &n);
-  for (i = 0; i < n; i++) {
-    char *sp = strchr(lines[i], ' '), *u;
-    if (sp) *sp = 0;
-    u = slug(lines[i]);
-    run("systemctl --user stop %s >/dev/null 2>&1 || true", u);
-    free(u);
-  }
-  free_lines(lines, n);
+  extras_systemctl("stop");
   systemctl_units("stop", 1, 1);
   printf("Detenido.\n");
   list_running();
@@ -2898,7 +3059,7 @@ static void cmd_rm(const char *m) {
     free(hd);
   }
   if (strcmp(m, model()) == 0) die("es el modelo activo");
-  if (is_extra(m)) die("esta levantado: strix-serve remove %s", m);
+  if (is_extra(m, NULL)) die("esta levantado: strix-serve remove %s", m);
   if (is_gufo_model(m)) {
     const char *args[3];
     args[0] = "model";
@@ -3001,7 +3162,7 @@ static void cmd_chat(const char *what) {
  * 127.0.0.1 a 0.0.0.0 y viceversa). El enlace de los puertos se fija al
  * crear los contenedores, asi que reinicia los que esten corriendo. */
 static void cmd_lan(const char *what) {
-  char **lines;
+  Inst *x;
   int n = 0, i, on, running = 0;
   if (!what || !*what) die_usage("lan", "on|off");
   if (!strcmp(what, "on")) on = 1;
@@ -3021,25 +3182,23 @@ static void cmd_lan(const char *what) {
     free(url);
     running = 1;
   }
-  lines = read_lines(EXTRA, &n);
+  x = read_extras(&n);
   for (i = 0; i < n; i++) {
-    char *sp = strchr(lines[i], ' '), *id, *u;
-    if (sp) *sp = 0;
-    id = lines[i];
-    u = slug(id);
+    char *id = public_name(x[i].id, x[i].mod), *u = slug(x[i].id, x[i].mod);
     if (strcmp(state_of(u), "activo") == 0) {
       char url[64];
       printf("Reiniciando %s...\n", id);
       run("systemctl --user restart %s", u);
-      snprintf(url, sizeof url, "http://127.0.0.1:%d/ready", port_of(id));
+      snprintf(url, sizeof url, "http://127.0.0.1:%d/ready", bind_port() + i + 1);
       if (!wait_url(url, 600))
         fprintf(stderr, "No volvio a arrancar %s; detalle: strix-serve logs %s\n",
                 id, u);
       running = 1;
     }
+    free(id);
     free(u);
   }
-  free_lines(lines, n);
+  free_extras(x, n);
   if (strcmp(state_of("stack-litellm"), "activo") == 0) {
     printf("Reiniciando stack-litellm...\n");
     run("systemctl --user restart stack-litellm");
@@ -3580,7 +3739,10 @@ static void usage(void) {
 "# Modelo propio (no viene de gufo model install):\n"
 "#   copia su .gguf a ~/.strix-serve/engines/gufo/models/<id>/ y usalo con use|add <id>\n"
 "strix-serve add <id> [contexto] levantar otro modelo a la vez\n"
-"strix-serve remove <id>         detener una instancia adicional\n"
+"strix-serve add asr|tts <id>    servir ese modelo como voz a texto / texto a voz,\n"
+"                                a la vez que el LLM (--dry-run: solo la unidad)\n"
+"strix-serve remove [asr|tts] <id>\n"
+"                                detener una instancia adicional\n"
 "strix-serve ps                  modelos elegidos y su estado\n"
 "strix-serve metrics             tok/s, KV y drafter por instancia\n"
 "strix-serve gufo <comando>      cualquier comando de gufo con GPU\n"
@@ -3644,6 +3806,7 @@ int main(int argc, char **argv) {
   PROFILEFILE = xasprintf("%s/profiles", HERE);
   SERVEDFILE = xasprintf("%s/served", HERE);
   PORTFILE = xasprintf("%s/port", HERE);
+  MODFILE = xasprintf("%s/modality", HERE);
   {
     const char *gm = getenv("GUFO_MODELS");
     MODELS = gm && *gm ? xstrdup(gm) : gmodels;
@@ -3662,8 +3825,8 @@ int main(int argc, char **argv) {
   else if (!strcmp(cmd, "profile") || !strcmp(cmd, "profiles"))
     cmd_profiles(argc - 2, argv + 2);
   else if (!strcmp(cmd, "gufo")) cmd_gufo(argc - 2, argv + 2);
-  else if (!strcmp(cmd, "add")) cmd_add(argc > 2 ? argv[2] : NULL, argc > 3 ? argv[3] : NULL);
-  else if (!strcmp(cmd, "remove")) cmd_remove(argc > 2 ? argv[2] : NULL);
+  else if (!strcmp(cmd, "add")) cmd_add(argc - 2, argv + 2);
+  else if (!strcmp(cmd, "remove")) cmd_remove(argc - 2, argv + 2);
   else if (!strcmp(cmd, "logs")) cmd_logs(argc > 2 ? argv[2] : NULL);
   else if (!strcmp(cmd, "models")) { cmd_models(argc - 2, argv + 2); }
   else if (!strcmp(cmd, "install")) cmd_install(argc - 2, argv + 2);

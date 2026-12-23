@@ -467,6 +467,15 @@ y con los que no expone el stack: `diagnose`, `bench`, `eval`, `transcribe`,
     strix-serve gufo model clean          # lista basura en models/ (borrar: --delete)
     strix-serve gufo bench --model /models/qwen4-35b-a3b-q4/Qwen4-35B-A3B-Q4_K_M.gguf
 
+#### Extensiones propias
+
+    strix-serve gufo extension install extensions/seamless_m4t_v2 --yes
+    strix-serve gufo extension list
+
+La carpeta local se monta en el contenedor y la extensión queda instalada en
+`~/.strix-serve/engines/gufo/extensions`, que también ven `gufo` y las units del
+stack. Tras instalar, reinicia con `strix-serve up` para que el servidor la cargue.
+
 Con Halogen corriendo está bloqueado (no hay GPU para un segundo proceso). Con
 Gufo también conviene parar el stack antes (`strix-serve down`) para los benches.
 

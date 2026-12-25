@@ -106,7 +106,8 @@ Docker has no user systemd: strix-serve translates the same units (in
 `state/units/`) to `docker run`, and Docker restarts containers that die.
 Differences:
 
-- `autostart on` needs Docker to start at boot (`sudo systemctl enable docker`).
+- `autostart on` needs Docker to start at boot (`sudo systemctl enable docker`),
+  and only brings back what was running: after `down`, run `up`.
 - With `lan on`, Docker opens the ports even if the firewall blocks them.
 - Images and volumes (Open WebUI users, LiteLLM keys) belong to each runtime
   and are not moved when you switch. Models are shared.

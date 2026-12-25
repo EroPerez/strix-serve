@@ -106,7 +106,8 @@ Con Docker no hay systemd de usuario: strix-serve traduce las mismas unidades
 Diferencias:
 
 - `autostart on` necesita que Docker arranque con el equipo
-  (`sudo systemctl enable docker`).
+  (`sudo systemctl enable docker`), y solo recupera lo que estaba en marcha:
+  tras `down` hace falta `up`.
 - Con `lan on`, Docker abre los puertos aunque el cortafuegos los bloquee.
 - Las imágenes y los volúmenes (usuarios de Open WebUI, claves de LiteLLM) son
   de cada motor: al cambiar no se trasladan. Los modelos sí se comparten.

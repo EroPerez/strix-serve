@@ -923,19 +923,9 @@ static char *gpu_groups(void) {
   return b.s;
 }
 
-/* valor de una linea de unidad, sin las comillas que lo envuelvan */
-static char *unquoted(const char *v) {
-  size_t n = strlen(v);
-  if (n >= 2 && (v[0] == '"' || v[0] == '\'') && v[n - 1] == v[0]) {
-    char *r = xstrdup(v + 1);
-    r[n - 2] = 0;
-    return r;
-  }
-  return xstrdup(v);
-}
-
-/* `Exec=`: separa en palabras, respetando comillas, y entrecomilla cada una */
-static void add_words(Buf *b, const char *s) {
+/* `Exec=` y `Environment=`: separa en palabras como Quadlet, quitando las
+ * comillas, y entrecomilla cada una (precedida de `flag`) */
+static void add_words(Buf *b, const char *flag, const char *s) {
   while (*s) {
     char *word, *w, quote = 0;
     while (*s == ' ' || *s == '\t') s++;
@@ -947,17 +937,40 @@ static void add_words(Buf *b, const char *s) {
       else *w++ = *s;
     }
     *w = 0;
-    buf_add(b, " %s", shq(word));
+    buf_add(b, " %s%s", flag, shq(word));
     free(word);
   }
 }
 
-static int docker_failed; /* un `docker run` no llego a arrancar */
+/* unidades cuyo `docker run` no llego a arrancar */
+static char *failed_units[32];
+static int n_failed;
+
+static void set_failed(const char *unit, int failed) {
+  int i;
+  for (i = 0; i < n_failed; i++)
+    if (!strcmp(failed_units[i], unit)) {
+      if (!failed) failed_units[i] = failed_units[--n_failed];
+      return;
+    }
+  if (failed && n_failed < 32) failed_units[n_failed++] = xstrdup(unit);
+}
+
+static int has_failed(const char *unit) {
+  int i;
+  for (i = 0; i < n_failed; i++)
+    if (!strcmp(failed_units[i], unit)) return 1;
+  return 0;
+}
 
 static int container_running(const char *name) {
   return run("test \"$(docker inspect --type container -f "
              "'{{.State.Running}} {{.State.Restarting}}' %s 2>/dev/null)\" = 'true false'",
              shq(name)) == 0;
+}
+
+static const char *restart_policy(void) {
+  return file_exists(xasprintf("%s/autostart", HERE)) ? "unless-stopped" : "on-failure";
 }
 
 static int docker_up(const char *unit);
@@ -966,7 +979,7 @@ static int docker_up(const char *unit);
 static int docker_up(const char *unit) {
   char *path = xasprintf("%s/%s.container", UNITS, unit);
   char **lines, *exec = NULL, *name = xstrdup(unit), *image = NULL;
-  const char *policy = "on-failure";
+  const char *policy = restart_policy();
   Buf b;
   int n = 0, i, rc, container = 0;
   lines = read_lines(path, &n);
@@ -981,7 +994,6 @@ static int docker_up(const char *unit) {
     char *l = lines[i], *v;
     if (*l == '[') {
       container = !strcmp(l, "[Container]");
-      if (!strcmp(l, "[Install]")) policy = "unless-stopped";
       continue;
     }
     if (!(v = strchr(l, '='))) continue;
@@ -1003,10 +1015,10 @@ static int docker_up(const char *unit) {
     else if (!strcmp(l, "AddDevice")) buf_add(&b, " --device %s", shq(v));
     else if (!strcmp(l, "Ulimit")) buf_add(&b, " --ulimit %s", shq(v));
     else if (!strcmp(l, "Volume")) buf_add(&b, " -v %s", shq(v));
-    else if (!strcmp(l, "Environment")) buf_add(&b, " -e %s", shq(unquoted(v)));
+    else if (!strcmp(l, "Environment")) add_words(&b, "-e ", v);
     else if (!strcmp(l, "EnvironmentFile")) buf_add(&b, " --env-file %s", shq(v));
     else if (!strcmp(l, "HealthCmd")) buf_add(&b, " --health-cmd %s", shq(v));
-    else if (!strcmp(l, "PodmanArgs")) add_words(&b, v);
+    else if (!strcmp(l, "PodmanArgs")) add_words(&b, "", v);
     else die("%s: '%s' no tiene equivalente en Docker", path, l);
   }
   if (!image) die("%s: falta Image=", path);
@@ -1017,15 +1029,15 @@ static int docker_up(const char *unit) {
     buf_init(&cmd);
     buf_add(&cmd, "docker run -d --name %s --restart %s%s %s", shq(name), policy,
             b.s ? b.s : "", shq(image));
-    if (exec) add_words(&cmd, exec);
+    if (exec) add_words(&cmd, "", exec);
     fflush(stdout);
     rc = run("%s >/dev/null", cmd.s);
     free(cmd.s);
   }
   if (rc) {
     fprintf(stderr, "No se pudo arrancar %s con Docker.\n", name);
-    docker_failed = 1;
   }
+  set_failed(unit, rc != 0);
   free_lines(lines, n);
   free(b.s);
   free(exec);
@@ -1036,26 +1048,12 @@ static int docker_up(const char *unit) {
 }
 
 /* con Docker no hay daemon-reload: solo se pone al dia la politica de reinicio
- * (autoarranque) de los contenedores que ya existen */
+ * de los contenedores que ya existen, tengan unidad todavia o no. El tunel no
+ * se toca: nunca arranca solo. */
 static void docker_reload(void) {
-  DIR *d = opendir(UNITS);
-  struct dirent *e;
-  if (!d) return;
-  while ((e = readdir(d))) {
-    size_t l = strlen(e->d_name);
-    char *path, *text, *name;
-    if (l <= 10 || strcmp(e->d_name + l - 10, ".container")) continue;
-    path = xasprintf("%s/%s", UNITS, e->d_name);
-    name = xasprintf("%.*s", (int)(l - 10), e->d_name);
-    text = read_file(path);
-    run("docker update --restart %s %s >/dev/null 2>&1",
-        text && strstr(text, "[Install]") ? "unless-stopped" : "on-failure",
-        shq(name));
-    free(text);
-    free(name);
-    free(path);
-  }
-  closedir(d);
+  run("docker ps -a --format '{{.Names}}' 2>/dev/null | grep '^stack-' | "
+      "grep -vx stack-tunnel | xargs -r docker update --restart %s >/dev/null 2>&1",
+      restart_policy());
 }
 
 /* `systemctl --user <verbo> <unidad>`, o su equivalente en Docker */
@@ -1157,6 +1155,26 @@ static void remove_podman_units(const char *home) {
   if (have("systemctl")) run("systemctl --user daemon-reload >/dev/null 2>&1");
 }
 
+static void remove_docker_containers(void) {
+  run("docker ps -a --format '{{.Names}}' 2>/dev/null | grep '^stack-' | "
+      "xargs -r docker rm -f >/dev/null 2>&1");
+}
+
+/* antes de levantar con un motor: que el otro no conserve una copia del stack
+ * que arranque sola, venga de `runtime` o de STRIX_SERVE_RUNTIME */
+static void leave_other_runtime(void) {
+  const char *other = is_docker() ? "podman" : "docker";
+  const char *home = getenv("HOME");
+  /* con Podman, solo si alguna vez se uso Docker */
+  if (!is_docker() && !is_dir(xasprintf("%s/units", HERE))) return;
+  if (have(other) &&
+      run("%s ps --format '{{.Names}}' 2>/dev/null | grep -q '^stack-'", other) == 0)
+    die("hay servicios en marcha con %s: paralos con "
+        "STRIX_SERVE_RUNTIME=%s strix-serve down", other, other);
+  if (is_docker()) remove_podman_units(home);
+  else if (have("docker")) remove_docker_containers();
+}
+
 static void cmd_runtime(const char *what) {
   const char *home = getenv("HOME");
   if (!what || !*what) {
@@ -1166,12 +1184,12 @@ static void cmd_runtime(const char *what) {
   if (strcmp(what, "podman") && strcmp(what, "docker"))
     die("uso: strix-serve runtime [podman|docker]");
   if (strcmp(what, CT)) {
+    if (have(CT) && run("%s ps >/dev/null 2>&1", CT))
+      die("%s no responde: arrancalo para comprobar que no queda nada en marcha", CT);
     if (have(CT) && run("%s ps --format '{{.Names}}' 2>/dev/null | grep -q '^stack-'", CT) == 0)
       die("hay servicios en marcha con %s: paralos con strix-serve down", CT);
     if (!strcmp(what, "docker")) remove_podman_units(home);
-    else if (have("docker"))
-      run("docker ps -a --format '{{.Names}}' 2>/dev/null | grep '^stack-' | "
-          "xargs -r docker rm -f >/dev/null 2>&1");
+    else if (have("docker")) remove_docker_containers();
   }
   write_file(RTFILE, xasprintf("%s\n", what));
   printf("Motor de contenedores: %s\n", what);
@@ -1772,6 +1790,7 @@ static void write_units(void) {
   char *path, *ap;
   Buf b;
   int has_auto;
+  leave_other_runtime();
   mkdir_p(UNITS);
   mkdir_p(MODELS);
   /* cada servicio recibe solo sus variables (Open WebUI no ve la base de LiteLLM) */
@@ -1904,13 +1923,26 @@ static void write_units(void) {
   free(web_env);
 }
 
+/* la unidad que responde en esa URL local, por su puerto */
+static const char *unit_of(const char *url) {
+  const char *colon = strrchr(url, ':');
+  int port = colon ? atoi(colon + 1) : 0, n = 0, i;
+  Inst *x;
+  if (port == 4000) return "stack-litellm";
+  if (port == 3000) return "stack-webui";
+  i = port - bind_port() - 1;
+  if (i < 0) return "stack-gufo";
+  x = read_extras(&n);
+  return i < n ? slug(x[i].id, x[i].mod) : "";
+}
+
 static int wait_url(const char *url, int segundos) {
   int i;
   char cmd[1024];
   snprintf(cmd, sizeof cmd, "curl -sf -m 3 %s >/dev/null 2>&1", shq(url));
   for (i = 0; i < segundos; i += 3) {
     if (run("%s", cmd) == 0) return 1;
-    if (docker_failed) return 0; /* no va a responder: no esperar */
+    if (n_failed && has_failed(unit_of(url))) return 0; /* no va a responder */
     sleep_s(3);
   }
   return 0;
@@ -3692,6 +3724,9 @@ static void cmd_autostart(const char *what) {
   }
   write_units();
   printf("Autoarranque: %s\n", what);
+  if (is_docker() && !strcmp(what, "on") && strcmp(state_of("stack-gufo"), "activo"))
+    printf("Con Docker solo vuelve a arrancar lo que estaba en marcha: "
+           "haz strix-serve up.\n");
   if (is_docker() && !strcmp(what, "on"))
     printf("Docker tiene que arrancar con el equipo: sudo systemctl enable docker\n");
   free(path);

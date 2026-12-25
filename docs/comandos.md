@@ -434,7 +434,10 @@ strix-serve add <id>
 cablean solos: `--mmproj` y `--speculative dflash2 --dflash-model`; para
 quitar el drafter automatico, `NO_DRAFT=1` en `engines/gufo/config`). Si no
 hay `.gguf` pero si hay `model.safetensors.index.json` o `*.safetensors`,
-`--model` apunta al directorio y lo sondea la extension correspondiente.
+`--model` apunta al directorio y lo sondea la extension correspondiente. Si
+hay **varios `.gguf` independientes** (modelos de varios ficheros, como
+NeuTTS Mini: backbone + decoder + voice-encoder), `--model` apunta tambien a
+la carpeta entera y la extension la sondea.
 
 ---
 

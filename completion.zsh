@@ -124,7 +124,7 @@ _strix_serve() {
     rm)      (( CURRENT == 3 )) && compadd -- $installed ;;
     remove)  (( CURRENT == 3 )) && compadd -- $modalidades $extra
              (( CURRENT == 4 )) && (( $modalidades[(Ie)$words[3]] )) && compadd -- $extra ;;
-    install) (( CURRENT == 3 )) && compadd -- qwen27-q4 qwen27-q8 qwen4-35b-a3b-q4 qwen4-35b-a3b-q8 \
+    install) (( CURRENT == 3 )) && compadd -- hf qwen27-q4 qwen27-q8 qwen4-35b-a3b-q4 qwen4-35b-a3b-q8 \
                inkling-2-mini flash-next-q4 deepseek41 ;;
     profile|profiles) (( CURRENT == 3 )) && compadd -- list add rm $perfiles ;;
     component) (( CURRENT == 3 )) && compadd -- litellm webui db tunnel ;;

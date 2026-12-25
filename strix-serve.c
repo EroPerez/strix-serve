@@ -1298,14 +1298,40 @@ static char *find_gguf(const char *dir, int mode) {
   return found;
 }
 
-/* valor de --model: el id si gufo lo registra, o la ruta al gguf si es propio */
+/* hay pesos safetensors en la raiz del directorio? modelos que ofrece una
+ * extension (p. ej. el INT4 de Muse-Glimmer) vienen como safetensors y gufo
+ * los sondea por directorio (busca model.safetensors.index.json). */
+static int has_safetensors(const char *dir) {
+  DIR *d = opendir(dir);
+  struct dirent *e;
+  int found = 0;
+  if (!d) return 0;
+  while ((e = readdir(d)) != NULL) {
+    size_t l = strlen(e->d_name);
+    if (!strcmp(e->d_name, "model.safetensors.index.json") ||
+        (l >= 12 && !strcasecmp(e->d_name + l - 12, ".safetensors"))) {
+      found = 1;
+      break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+
+/* valor de --model: el id si gufo lo registra, la ruta al gguf si es propio,
+ * o el directorio si trae safetensors (los sondea la extension) o no es LLM */
 static char *weights_of(const char *m, const char *mod) {
   char *dir = xasprintf("%s/%s", MODELS, m);
   char *f;
   if (is_gufo_model(m)) { free(dir); return xstrdup(m); }
   f = modality_info(mod)->dir ? NULL : find_gguf(dir, 0);
-  /* fuera de los LLM el modelo puede ser una carpeta (safetensors, diffusers) */
-  if (!f && !is_llm(mod)) { free(dir); return xasprintf("/models/%s", m); }
+  /* fuera de los LLM el modelo puede ser una carpeta (safetensors, diffusers);
+   * dentro de los LLM tambien si trae safetensors (p. ej. el INT4 de
+   * Muse-Glimmer, que sondea la extension) */
+  if (!f && (!is_llm(mod) || has_safetensors(dir))) {
+    free(dir);
+    return xasprintf("/models/%s", m);
+  }
   if (!f) die("no hay ningun .gguf de pesos en %s (modelo propio)", dir);
   {
     char *r = xasprintf("/models/%s/%s", m, f);
@@ -1313,6 +1339,34 @@ static char *weights_of(const char *m, const char *mod) {
     free(dir);
     return r;
   }
+}
+
+/* argumentos extra de `gufo serve` para un modelo: fichero
+ * models/<id>/strix-serve.args (una opcion por linea; # comentava). Se
+ * anaden al final del comando, asi manda el usuario sobre lo que fija
+ * strix-serve. NULL si no hay fichero ni lineas utiles. */
+static char *model_serve_args(const char *m) {
+  char *path = xasprintf("%s/%s/strix-serve.args", MODELS, m);
+  char **lines;
+  int n = 0, i;
+  Buf b;
+  lines = read_lines(path, &n);
+  free(path);
+  if (!lines) return NULL;
+  buf_init(&b);
+  for (i = 0; i < n; i++) {
+    char *p = lines[i];
+    size_t l;
+    while (*p == ' ' || *p == '\t') p++;
+    l = strlen(p);
+    while (l && (p[l - 1] == ' ' || p[l - 1] == '\t' || p[l - 1] == '\r'))
+      p[--l] = 0;
+    if (!*p || *p == '#') continue;
+    buf_add(&b, "%s%s", b.n ? " " : "", p);
+  }
+  free_lines(lines, n);
+  if (!b.n) { free(b.s); return NULL; }
+  return b.s;
 }
 
 static long dir_size(const char *path) { /* tamaño total, sin seguir symlinks */
@@ -1531,6 +1585,15 @@ static void gufo_unit(const char *m, const char *mod, const char *unit, int port
   mm = modality_info(mod)->mmproj ? find_gguf(dir, 2) : NULL;
   if (mm)
     buf_add(&args, " --mmproj /models/%s/%s", m, mm);
+  /* parametros extra del usuario (models/<id>/strix-serve.args): al final,
+   * asi manda el usuario (p. ej. --dflash-model, --current-date, --cache-disk) */
+  {
+    char *xa = model_serve_args(m);
+    if (xa) {
+      buf_add(&args, " %s", xa);
+      free(xa);
+    }
+  }
   buf_init(&b);
   buf_add(&b,
     "[Unit]\n"
@@ -3573,14 +3636,109 @@ static void cmd_models_custom(int with_halogen) {
   if (with_halogen) list_halogen_models();
 }
 
+/* install hf <OWNER>/<NAME> [--revision <rev>] [--as <id>]
+ *              [--draft <OWNER>/<NAME>] [--draft-revision <rev>]
+ * Baja repos de Hugging Face al directorio de modelos de gufo con el CLI
+ * `hf` del host (o `huggingface-cli`), sin pasar por el registro de gufo:
+ * para modelos que ofrece una extension (p. ej. Muse-Glimmer) cuyo repo
+ * conviene fijar a una revision concreta. Con --draft baja ademas el
+ * drafter DFlash2 a <id>/assistant y, si no existe todavia, escribe
+ * <id>/strix-serve.args con --speculative dflash2 --dflash-model para que
+ * `up` lo sirva con decodificacion especulativa. */
+static void cmd_install_hf(int argc, char **argv) {
+  const char *repo = NULL, *rev = NULL, *as = NULL, *draft = NULL, *drev = NULL;
+  const char *hf = NULL;
+  const char *uso = "<OWNER>/<NAME> [--revision <rev>] [--as <id>] "
+                    "[--draft <OWNER>/<NAME>] [--draft-revision <rev>]";
+  char *id, *dest, *ddir = NULL, *sp = NULL, *rarg;
+  int i, rc;
+  for (i = 0; i < argc; i++) {
+    const char *a = argv[i];
+    if (!strcmp(a, "--revision")) {
+      if (i + 1 >= argc) die("falta la revision despues de --revision");
+      rev = argv[++i];
+    } else if (!strcmp(a, "--as")) {
+      if (i + 1 >= argc) die("falta el id despues de --as");
+      as = argv[++i];
+    } else if (!strcmp(a, "--draft")) {
+      if (i + 1 >= argc) die("falta el repo despues de --draft");
+      draft = argv[++i];
+    } else if (!strcmp(a, "--draft-revision")) {
+      if (i + 1 >= argc) die("falta la revision despues de --draft-revision");
+      drev = argv[++i];
+    } else if (!strcmp(a, "--gufo") || !strcmp(a, "--halogen")) {
+      /* hf siempre cae en el directorio de modelos de gufo */
+    } else if (!repo) repo = a;
+    else die_usage("install hf", uso);
+  }
+  if (!repo || !strchr(repo, '/')) die_usage("install hf", uso);
+  if (!draft && drev)
+    die("--draft-revision solo tiene sentido con --draft");
+  /* CLI de huggingface en el host (el token de `hf auth login` vale igual) */
+  if (run("command -v hf >/dev/null 2>&1") == 0) hf = "hf";
+  else if (run("command -v huggingface-cli >/dev/null 2>&1") == 0)
+    hf = "huggingface-cli";
+  else
+    die("no encuentro el CLI de huggingface (hf / huggingface-cli).\n"
+        "Instalalo con: pip install -U huggingface_hub");
+  if (as) id = xstrdup(as);
+  else {
+    const char *base = strrchr(repo, '/');
+    id = xstrdup(base && base[1] ? base + 1 : repo);
+  }
+  dest = xasprintf("%s/%s", MODELS, id);
+  mkdir_p(dest);
+  rarg = rev ? xasprintf(" --revision '%s'", rev) : xstrdup("");
+  printf("Descargando %s en %s ...\n", repo, dest);
+  rc = run("%s download '%s'%s --local-dir '%s'", hf, repo, rarg, dest);
+  free(rarg);
+  if (rc != 0) die("fallo la descarga de %s (codigo %d)", repo, rc);
+  if (draft) {
+    ddir = xasprintf("%s/assistant", dest);
+    mkdir_p(ddir);
+    rarg = drev ? xasprintf(" --revision '%s'", drev) : xstrdup("");
+    printf("Descargando el drafter %s en %s ...\n", draft, ddir);
+    rc = run("%s download '%s'%s --local-dir '%s'", hf, draft, rarg, ddir);
+    free(rarg);
+    if (rc != 0) die("fallo la descarga del drafter %s (codigo %d)", draft, rc);
+    /* que `up` lo sirva con dflash2 (sin pisar un strix-serve.args a mano) */
+    sp = xasprintf("%s/strix-serve.args", dest);
+    if (file_exists(sp))
+      printf("Ya existia %s: lo dejo como esta.\n", sp);
+    else {
+      char *txt = xasprintf(
+          "--speculative dflash2 --dflash-model /models/%s/assistant\n", id);
+      write_file(sp, txt);
+      printf("Escrito %s con: %s", sp, txt);
+      free(txt);
+    }
+  }
+  printf("\nActivalo con: strix-serve use %s\n", id);
+  printf("Mas parametros de gufo serve: models/%s/strix-serve.args "
+         "(una opcion por linea)\n", id);
+  free(id);
+  free(dest);
+  free(ddir);
+  free(sp);
+}
+
 /* install: con gufo descarga del registro; con halogen prepara el modelo
  * (copia el checkpoint a su directorio o registra el repo para que el propio
  * servidor lo descargue en el primer up). Por defecto usa el motor activo;
- * --gufo/--halogen lo fuerzan. */
+ * --gufo/--halogen lo fuerzan. `install hf <repo>` baja repos de Hugging
+ * Face con revision fijada (ver cmd_install_hf). */
 static void cmd_install(int argc, char **argv) {
   const char *args[3];
   const char *id = NULL;
   int halogen = engine_is_halogen(), i, rc;
+  for (i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--gufo") || !strcmp(argv[i], "--halogen")) continue;
+    if (!strcmp(argv[i], "hf")) { /* pasa solo lo que viene despues de "hf" */
+      cmd_install_hf(argc - 1 - i, argv + i + 1);
+      return;
+    }
+    break;
+  }
   for (i = 0; i < argc; i++) {
     if (!strcmp(argv[i], "--halogen")) halogen = 1;
     else if (!strcmp(argv[i], "--gufo")) halogen = 0;
@@ -4342,10 +4500,23 @@ static void usage(void) {
 "strix-serve models [gufo|halogen] listar modelos (oficiales, propios y de halogen)\n"
 "strix-serve install [--gufo|--halogen] <id>\n"
 "                                descargar (gufo) o preparar (halogen) un modelo\n"
+"strix-serve install hf <OWNER>/<NAME> [--revision <rev>] [--as <id>]\n"
+"                                bajar un repo de Hugging Face (fijando la\n"
+"                                revision) a models/<id>/ con el CLI hf del host;\n"
+"                                para modelos que ofrece una extension\n"
+"      [--draft <OWNER>/<NAME>] [--draft-revision <rev>]\n"
+"                                con --draft baja ademas el drafter DFlash2 a\n"
+"                                <id>/assistant y escribe <id>/strix-serve.args\n"
+"                                (--speculative dflash2 --dflash-model)\n"
 "strix-serve use <id>            cambiar el modelo principal (solo gufo)\n"
 "strix-serve rm <id>             borrar un modelo de gufo o checkpoint de halogen\n"
 "# Modelo propio (no viene de gufo model install):\n"
 "#   copia su .gguf a ~/.strix-serve/engines/gufo/models/<id>/ y usalo con use|add <id>\n"
+"#   (los modelos safetensors que sondea una extension tambien valen)\n"
+"# Parametros extra a `gufo serve` por modelo: models/<id>/strix-serve.args\n"
+"#   (una opcion por linea; # comentava; se anaden al final y mandan ellos)\n"
+"# Variables de entorno de un motor: engines/<gufo|halogen>/config, KEY=VALUE\n"
+"#   -> lineas Environment= en la unidad (asi se pasan params a halogen)\n"
 "strix-serve add <id> [contexto] levantar otro modelo a la vez\n"
 "strix-serve add <modalidad> <id>\n"
 "                                otra instancia de gufo que no es un LLM, a la vez\n"

@@ -11,7 +11,7 @@
  * estado en ficheros planos. Compilado con Cosmopolitan Libc
  * (https://github.com/jart/cosmopolitan) para que sea un unico binario
  * "build-once, run-anywhere": funciona en Linux, Windows y macOS sin
- * dependencias. Solo necesita podman, systemctl y curl en la maquina.
+ * dependencias. Solo necesita curl y Podman (con systemctl) o Docker.
  *
  * Compilar:  make release   (o: cosmocc -O2 -o strix-serve.exe strix-serve.c)
  * Correr:    ./strix-serve.exe help
@@ -170,6 +170,9 @@ static int run(const char *fmt, ...) {
   if (rc == -1) return -1;
   return WIFEXITED(rc) ? WEXITSTATUS(rc) : 128 + WTERMSIG(rc);
 }
+
+static char *cmd_line(const char *cmd); /* primera linea de su salida */
+static void svc_quiet(const char *verb, const char *unit);
 
 /* lee un archivo completo; NULL si no existe */
 static char *read_file(const char *path) {
@@ -730,7 +733,7 @@ static void drop_extra(const char *m, const char *mod) {
   char *path = xasprintf("%s/%s.container", UNITS, u);
   int n = 0, i, k = 0;
   Inst *x;
-  run("systemctl --user stop %s >/dev/null 2>&1 || true", u);
+  svc_quiet("stop", u);
   unlink(path);
   free(path);
   free(u);
@@ -748,7 +751,7 @@ static void extras_systemctl(const char *verb) {
   Inst *x = read_extras(&n);
   for (i = 0; i < n; i++) {
     char *u = slug(x[i].id, x[i].mod);
-    run("systemctl --user %s %s >/dev/null 2>&1 || true", verb, u);
+    svc_quiet(verb, u);
     free(u);
   }
   free_extras(x, n);
@@ -868,16 +871,322 @@ static char *envval(const char *key) { /* valor de una variable en .env */
   return val ? val : xstrdup("");
 }
 
+/* ------------------------------------------------------------ podman o docker */
+
+/* Las unidades Quadlet son la unica descripcion de cada servicio. Con Podman
+ * las lleva systemd; con Docker se traducen aqui a `docker run`, y el propio
+ * Docker las reintenta (politica de reinicio) y guarda sus registros. */
+static const char *CT = "podman"; /* motor de contenedores */
+static const char *RTFILE;        /* eleccion guardada */
+
+static int is_docker(void) { return !strcmp(CT, "docker"); }
+
+static int docker_rootless(void) {
+  static int r = -1;
+  if (r < 0)
+    r = run("docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q rootless") == 0;
+  return r;
+}
+
+/* el proceso escribe en las carpetas montadas como el usuario del host */
+static char *run_as(void) {
+  if (!is_docker()) return xstrdup("--userns=keep-id:uid=1000,gid=1000");
+  /* rootless: el root del contenedor ya es el usuario */
+  if (docker_rootless()) return xstrdup("--user 0:0 -e HOME=/tmp");
+  return xasprintf("--user %u:%u -e HOME=/tmp", (unsigned)getuid(), (unsigned)getgid());
+}
+
+static void add_group(Buf *b, const char *device) {
+  struct stat st;
+  char flag[40];
+  if (stat(device, &st)) return;
+  snprintf(flag, sizeof flag, "--group-add %u ", (unsigned)st.st_gid);
+  if (!b->s || !strstr(b->s, flag)) buf_add(b, "%s", flag);
+}
+
+/* grupos con acceso a la GPU y la NPU: Docker no tiene `keep-groups` */
+static char *gpu_groups(void) {
+  Buf b;
+  DIR *d;
+  struct dirent *e;
+  if (!is_docker()) return xstrdup("--group-add keep-groups ");
+  buf_init(&b);
+  buf_add(&b, "%s", "");
+  add_group(&b, "/dev/kfd");
+  if ((d = opendir("/dev/dri"))) {
+    while ((e = readdir(d)))
+      if (e->d_name[0] != '.')
+        add_group(&b, xasprintf("/dev/dri/%s", e->d_name));
+    closedir(d);
+  }
+  add_group(&b, "/dev/accel/accel0");
+  return b.s;
+}
+
+/* valor de una linea de unidad, sin las comillas que lo envuelvan */
+static char *unquoted(const char *v) {
+  size_t n = strlen(v);
+  if (n >= 2 && (v[0] == '"' || v[0] == '\'') && v[n - 1] == v[0]) {
+    char *r = xstrdup(v + 1);
+    r[n - 2] = 0;
+    return r;
+  }
+  return xstrdup(v);
+}
+
+/* `Exec=`: separa en palabras, respetando comillas, y entrecomilla cada una */
+static void add_words(Buf *b, const char *s) {
+  while (*s) {
+    char *word, *w, quote = 0;
+    while (*s == ' ' || *s == '\t') s++;
+    if (!*s) return;
+    word = w = xstrdup(s);
+    for (; *s && (quote || (*s != ' ' && *s != '\t')); s++) {
+      if (quote && *s == quote) quote = 0;
+      else if (!quote && (*s == '"' || *s == '\'')) quote = *s;
+      else *w++ = *s;
+    }
+    *w = 0;
+    buf_add(b, " %s", shq(word));
+    free(word);
+  }
+}
+
+static int docker_failed; /* un `docker run` no llego a arrancar */
+
+static int container_running(const char *name) {
+  return run("test \"$(docker inspect --type container -f "
+             "'{{.State.Running}} {{.State.Restarting}}' %s 2>/dev/null)\" = 'true false'",
+             shq(name)) == 0;
+}
+
+static int docker_up(const char *unit);
+
+/* crea y arranca el contenedor de una unidad */
+static int docker_up(const char *unit) {
+  char *path = xasprintf("%s/%s.container", UNITS, unit);
+  char **lines, *exec = NULL, *name = xstrdup(unit), *image = NULL;
+  const char *policy = "on-failure";
+  Buf b;
+  int n = 0, i, rc, container = 0;
+  lines = read_lines(path, &n);
+  if (!lines) {
+    fprintf(stderr, "No hay unidad %s\n", path);
+    free(path);
+    free(name);
+    return 1;
+  }
+  buf_init(&b);
+  for (i = 0; i < n; i++) {
+    char *l = lines[i], *v;
+    if (*l == '[') {
+      container = !strcmp(l, "[Container]");
+      if (!strcmp(l, "[Install]")) policy = "unless-stopped";
+      continue;
+    }
+    if (!(v = strchr(l, '='))) continue;
+    *v++ = 0;
+    if (!strcmp(l, "Requires")) {
+      char *dep = xstrdup(v), *dot = strstr(dep, ".service");
+      if (dot) *dot = 0;
+      if (!container_running(dep)) docker_up(dep);
+      free(dep);
+    }
+    if (!container) continue;
+    if (!strcmp(l, "ContainerName")) { free(name); name = xstrdup(v); }
+    else if (!strcmp(l, "Image")) image = xstrdup(v);
+    else if (!strcmp(l, "Exec")) exec = xstrdup(v);
+    else if (!strcmp(l, "Network")) buf_add(&b, " --network stack");
+    else if (!strcmp(l, "PublishPort")) buf_add(&b, " -p %s", shq(v));
+    else if (!strcmp(l, "UserNS")) buf_add(&b, " %s", run_as());
+    else if (!strcmp(l, "GroupAdd")) buf_add(&b, " %s", gpu_groups());
+    else if (!strcmp(l, "AddDevice")) buf_add(&b, " --device %s", shq(v));
+    else if (!strcmp(l, "Ulimit")) buf_add(&b, " --ulimit %s", shq(v));
+    else if (!strcmp(l, "Volume")) buf_add(&b, " -v %s", shq(v));
+    else if (!strcmp(l, "Environment")) buf_add(&b, " -e %s", shq(unquoted(v)));
+    else if (!strcmp(l, "EnvironmentFile")) buf_add(&b, " --env-file %s", shq(v));
+    else if (!strcmp(l, "HealthCmd")) buf_add(&b, " --health-cmd %s", shq(v));
+    else if (!strcmp(l, "PodmanArgs")) add_words(&b, v);
+    else die("%s: '%s' no tiene equivalente en Docker", path, l);
+  }
+  if (!image) die("%s: falta Image=", path);
+  run("docker network inspect stack >/dev/null 2>&1 || docker network create stack >/dev/null");
+  run("docker rm -f %s >/dev/null 2>&1", shq(name));
+  {
+    Buf cmd;
+    buf_init(&cmd);
+    buf_add(&cmd, "docker run -d --name %s --restart %s%s %s", shq(name), policy,
+            b.s ? b.s : "", shq(image));
+    if (exec) add_words(&cmd, exec);
+    fflush(stdout);
+    rc = run("%s >/dev/null", cmd.s);
+    free(cmd.s);
+  }
+  if (rc) {
+    fprintf(stderr, "No se pudo arrancar %s con Docker.\n", name);
+    docker_failed = 1;
+  }
+  free_lines(lines, n);
+  free(b.s);
+  free(exec);
+  free(image);
+  free(name);
+  free(path);
+  return rc;
+}
+
+/* con Docker no hay daemon-reload: solo se pone al dia la politica de reinicio
+ * (autoarranque) de los contenedores que ya existen */
+static void docker_reload(void) {
+  DIR *d = opendir(UNITS);
+  struct dirent *e;
+  if (!d) return;
+  while ((e = readdir(d))) {
+    size_t l = strlen(e->d_name);
+    char *path, *text, *name;
+    if (l <= 10 || strcmp(e->d_name + l - 10, ".container")) continue;
+    path = xasprintf("%s/%s", UNITS, e->d_name);
+    name = xasprintf("%.*s", (int)(l - 10), e->d_name);
+    text = read_file(path);
+    run("docker update --restart %s %s >/dev/null 2>&1",
+        text && strstr(text, "[Install]") ? "unless-stopped" : "on-failure",
+        shq(name));
+    free(text);
+    free(name);
+    free(path);
+  }
+  closedir(d);
+}
+
+/* `systemctl --user <verbo> <unidad>`, o su equivalente en Docker */
+static int svc(const char *verb, const char *unit) {
+  if (!is_docker()) {
+    if (!strcmp(verb, "is-active"))
+      return run("systemctl --user is-active --quiet %s", shq(unit));
+    return run("systemctl --user %s %s", verb, shq(unit));
+  }
+  if (!strcmp(verb, "restart")) return docker_up(unit);
+  if (!strcmp(verb, "start")) return container_running(unit) ? 0 : docker_up(unit);
+  if (!strcmp(verb, "is-active")) return container_running(unit) ? 0 : 3;
+  if (!strcmp(verb, "stop")) run("docker rm -f %s >/dev/null 2>&1", shq(unit));
+  return 0; /* disable y reset-failed no hacen falta */
+}
+
+static void svc_quiet(const char *verb, const char *unit) {
+  if (!is_docker())
+    run("systemctl --user %s %s >/dev/null 2>&1 || true", verb, shq(unit));
+  else
+    svc(verb, unit);
+}
+
+static int svc_reload(void) {
+  if (!is_docker()) return run("systemctl --user daemon-reload");
+  docker_reload();
+  return 0;
+}
+
+/* la orden que muestra los registros de una unidad */
+static char *logs_cmd(const char *unit, const char *opts) {
+  return is_docker() ? xasprintf("docker logs %s %s 2>&1", opts, shq(unit))
+                     : xasprintf("journalctl --user -u %s --no-pager %s", shq(unit), opts);
+}
+
+static void show_logs(const char *unit, int lines) {
+  char opts[32];
+  snprintf(opts, sizeof opts, is_docker() ? "--tail %d" : "-n %d", lines);
+  run("%s | cut -c1-300 >&2", logs_cmd(unit, opts));
+}
+
+/* "active", "activating", "failed", "inactive" o "" si no se sabe */
+static char *svc_state(const char *unit) {
+  if (!is_docker())
+    return cmd_line(xasprintf("systemctl --user is-active %s 2>/dev/null", shq(unit)));
+  return cmd_line(xasprintf(
+    "docker inspect --type container -f '{{if .State.Restarting}}activating"
+    "{{else if .State.Running}}active{{else if .State.ExitCode}}failed"
+    "{{else}}inactive{{end}}' %s 2>/dev/null", shq(unit)));
+}
+
+static char *svc_restarts(const char *unit) {
+  if (!is_docker())
+    return cmd_line(xasprintf("systemctl --user show -p NRestarts --value %s", shq(unit)));
+  return cmd_line(xasprintf("docker inspect -f '{{.RestartCount}}' %s 2>/dev/null", shq(unit)));
+}
+
+static int have(const char *program) {
+  return run("command -v %s >/dev/null 2>&1", program) == 0;
+}
+
+/* STRIX_SERVE_RUNTIME, lo elegido con `runtime`, o el que haya (Podman antes) */
+static void pick_runtime(void) {
+  const char *env = getenv("STRIX_SERVE_RUNTIME");
+  char *saved = read_file(RTFILE), *want;
+  if (env && *env) want = xstrdup(env);
+  else if (saved) {
+    saved[strcspn(saved, "\r\n")] = 0;
+    want = xstrdup(saved);
+  } else want = xstrdup(!have("podman") && have("docker") ? "docker" : "podman");
+  if (strcmp(want, "podman") && strcmp(want, "docker"))
+    die("motor de contenedores desconocido: %s (podman o docker)", want);
+  CT = want;
+  free(saved);
+}
+
+/* carpeta de unidades: systemd solo debe ver las de Podman, o arrancaria su
+ * copia del stack al reiniciar el equipo */
+static const char *units_dir(const char *home) {
+  return is_docker() ? xasprintf("%s/units", HERE)
+                     : xasprintf("%s/.config/containers/systemd", home);
+}
+
+static void remove_podman_units(const char *home) {
+  char *dir = xasprintf("%s/.config/containers/systemd", home);
+  DIR *d = opendir(dir);
+  struct dirent *e;
+  if (!d) return;
+  while ((e = readdir(d))) {
+    const char *f = e->d_name;
+    size_t l = strlen(f);
+    if (!strcmp(f, "stack.network") || !strcmp(f, "stack-db.container") ||
+        !strcmp(f, "stack-litellm.container") || !strcmp(f, "stack-webui.container") ||
+        !strcmp(f, "stack-gufo.container") ||
+        (!strncmp(f, "stack-gufo-", 11) && l > 10 && !strcmp(f + l - 10, ".container")))
+      unlink(xasprintf("%s/%s", dir, f));
+  }
+  closedir(d);
+  if (have("systemctl")) run("systemctl --user daemon-reload >/dev/null 2>&1");
+}
+
+static void cmd_runtime(const char *what) {
+  const char *home = getenv("HOME");
+  if (!what || !*what) {
+    printf("%s\n", CT);
+    return;
+  }
+  if (strcmp(what, "podman") && strcmp(what, "docker"))
+    die("uso: strix-serve runtime [podman|docker]");
+  if (strcmp(what, CT)) {
+    if (have(CT) && run("%s ps --format '{{.Names}}' 2>/dev/null | grep -q '^stack-'", CT) == 0)
+      die("hay servicios en marcha con %s: paralos con strix-serve down", CT);
+    if (!strcmp(what, "docker")) remove_podman_units(home);
+    else if (have("docker"))
+      run("docker ps -a --format '{{.Names}}' 2>/dev/null | grep '^stack-' | "
+          "xargs -r docker rm -f >/dev/null 2>&1");
+  }
+  write_file(RTFILE, xasprintf("%s\n", what));
+  printf("Motor de contenedores: %s\n", what);
+}
+
 /* ------------------------------------------------------------------ gufo y units */
 
 static int gufo_cli(int argc, char **argv) { /* podman run ... gufo <args> */
   Buf b;
   int i, rc;
   buf_init(&b);
-  buf_add(&b, "podman run --rm %s--userns=keep-id:uid=1000,gid=1000 "
+  buf_add(&b, "%s run --rm %s%s "
               "-e GUFO_MODELS_DIR=/models -e GUFO_EXTENSIONS_DIR=/extensions "
               "-v %s -v %s %s gufo",
-          isatty(1) ? "-t " : "", shq(xasprintf("%s:/models:z", MODELS)),
+          CT, isatty(1) ? "-t " : "", run_as(), shq(xasprintf("%s:/models:z", MODELS)),
           shq(xasprintf("%s:/extensions:z", EXTDIR)), shq(GUFO_IMG));
   for (i = 0; i < argc; i++)
     buf_add(&b, " %s", shq(argv[i]));
@@ -911,12 +1220,12 @@ static void cmd_gufo(int argc, char **argv) {
     die("halogen esta corriendo y se queda con la GPU; no puede haber un\n"
         "segundo proceso. Paralo con: strix-serve down");
   buf_init(&b);
-  buf_add(&b, "podman run --rm -i %s--device /dev/kfd --device /dev/dri "
-              "--group-add keep-groups --ulimit memlock=-1:-1 "
-              "--userns=keep-id:uid=1000,gid=1000 "
+  buf_add(&b, "%s run --rm -i %s--device /dev/kfd --device /dev/dri "
+              "%s--ulimit memlock=-1:-1 %s "
               "-e GUFO_MODELS_DIR=/models -e GUFO_EXTENSIONS_DIR=/extensions "
               "-v %s -v %s",
-          isatty(1) ? "-t " : "", shq(xasprintf("%s:/models:z", MODELS)),
+          CT, isatty(1) ? "-t " : "", gpu_groups(), run_as(),
+          shq(xasprintf("%s:/models:z", MODELS)),
           shq(xasprintf("%s:/extensions:z", EXTDIR)));
   /* `extension install <carpeta>`: la carpeta local se monta dentro del
    * contenedor y se pasa la ruta de dentro (el contenedor no ve el host). */
@@ -1588,7 +1897,7 @@ static void write_units(void) {
     }
     free_extras(x, n);
   }
-  if (run("systemctl --user daemon-reload"))
+  if (svc_reload())
     die("no se pudo recargar systemd de usuario");
   free(db_env);
   free(ll_env);
@@ -1601,6 +1910,7 @@ static int wait_url(const char *url, int segundos) {
   snprintf(cmd, sizeof cmd, "curl -sf -m 3 %s >/dev/null 2>&1", shq(url));
   for (i = 0; i < segundos; i += 3) {
     if (run("%s", cmd) == 0) return 1;
+    if (docker_failed) return 0; /* no va a responder: no esperar */
     sleep_s(3);
   }
   return 0;
@@ -1608,8 +1918,8 @@ static int wait_url(const char *url, int segundos) {
 
 static char *state_of(const char *container) { /* activo | detenido */
   char *cmd = xasprintf(
-    "podman ps --format '{{.Names}}' 2>/dev/null | grep -qx %s",
-    shq(container));
+    "%s ps --format '{{.Names}}' 2>/dev/null | grep -qx %s",
+    CT, shq(container));
   int rc = run("%s", cmd);
   free(cmd);
   return xstrdup(rc == 0 ? "activo" : "detenido");
@@ -1909,13 +2219,13 @@ static void apply_profile(UpOpts *o) {
  * ni una (Failed to enqueue jobs) */
 static void systemctl_units(const char *verb, int with_engine, int want_chat) {
   if (comp_on("db"))
-    run("systemctl --user %s stack-db >/dev/null 2>&1 || true", verb);
+    svc_quiet(verb, "stack-db");
   if (with_engine)
-    run("systemctl --user %s stack-gufo >/dev/null 2>&1 || true", verb);
+    svc_quiet(verb, "stack-gufo");
   if (comp_on("litellm"))
-    run("systemctl --user %s stack-litellm >/dev/null 2>&1 || true", verb);
+    svc_quiet(verb, "stack-litellm");
   if (want_chat && comp_on("webui") && comp_on("litellm"))
-    run("systemctl --user %s stack-webui >/dev/null 2>&1 || true", verb);
+    svc_quiet(verb, "stack-webui");
 }
 
 /* reinicia el stack completo, o solo los componentes (sin motor) */
@@ -1954,7 +2264,7 @@ static void stop_foreign_units(void) {
     u = xasprintf("%.*s", (int)(l - 10), name);
     if (!unit_in_use(u)) {
       printf("Deteniendo instancia ajena: %s\n", u + 11);
-      run("systemctl --user stop %s >/dev/null 2>&1 || true", shq(u));
+      svc_quiet("stop", u);
     }
     free(u);
   }
@@ -2035,7 +2345,7 @@ static void ensure_gpu_free(int force) {
       while (l && (a[l - 1] == '\n' || a[l - 1] == '\r')) a[--l] = 0;
       if (*a && (a[0] == 'n' || a[0] == 'N')) {
         /* no se toca nada mas: se deja el stack como estaba */
-        run("systemctl --user start stack-gufo >/dev/null 2>&1 || true");
+        svc_quiet("start", "stack-gufo");
         die("cancelado: la GPU sigue ocupada (he vuelto a levantar lo de antes)");
       }
     }
@@ -2121,8 +2431,8 @@ static void print_dry(const char *model_id, const char *mod, const char *unit,
 /* ------------------------------------------------------------- up: halogen */
 
 static void restart_engine(void) {
-  if (run("systemctl --user restart stack-gufo")) {
-    run("journalctl --user -u stack-gufo.service -n 15 --no-pager >&2");
+  if (svc("restart", "stack-gufo")) {
+    show_logs("stack-gufo", 15);
     die("fallo stack-gufo; revisa Quadlet: %s/stack-gufo.container", UNITS);
   }
 }
@@ -2131,17 +2441,17 @@ static void start_halogen(const char *url) {
   char *dir = halo_dir();
   time_t start, next;
   fflush(stdout);
-  if (run("podman image exists %s", shq(HALOGEN_IMG))) {
+  if (run("%s image inspect %s >/dev/null 2>&1", CT, shq(HALOGEN_IMG))) {
     fprintf(stderr, "Descargando imagen %s...\n", HALOGEN_IMG);
-    if (run("podman pull %s", shq(HALOGEN_IMG)))
+    if (run("%s pull %s", CT, shq(HALOGEN_IMG)))
       die("fallo la descarga de la imagen %s", HALOGEN_IMG);
   }
   restart_engine();
   fprintf(stderr, "Esperando a Halogen. Logs en vivo: strix-serve logs halogen\n");
   start = next = time(NULL);
   while (time(NULL) - start < 3600) {
-    if (run("systemctl --user is-active --quiet stack-gufo")) {
-      run("journalctl --user -u stack-gufo.service -n 25 --no-pager >&2");
+    if (svc("is-active", "stack-gufo")) {
+      show_logs("stack-gufo", 25);
       die("Halogen se detuvo durante el arranque: strix-serve logs halogen");
     }
     if (!run("curl -sf -m 3 %s >/dev/null 2>&1", shq(url))) {
@@ -2191,7 +2501,7 @@ static void cmd_up_halogen(UpOpts *o, int argc, char **argv) {
   init_env();
   stop_foreign_units();
   /* nuestra propia instancia se para ahora: `up` la vuelve a levantar */
-  run("systemctl --user stop stack-gufo >/dev/null 2>&1 || true");
+  svc_quiet("stop", "stack-gufo");
   ensure_gpu_free(o->force);
   {
     char *m = halo_model();
@@ -2411,15 +2721,15 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
   }
   if (!want_chat) {
     /* si quedo corriendo de una sesion anterior, pararlo y deshabilitarlo */
-    run("systemctl --user stop stack-webui >/dev/null 2>&1 || true");
-    run("systemctl --user disable stack-webui >/dev/null 2>&1 || true");
+    svc_quiet("stop", "stack-webui");
+    svc_quiet("disable", "stack-webui");
   }
 
   init_env();
   drop_all_extras(); /* soltar las instancias anteriores */
   /* instancias ajenas (gufo-stack) fuera y GPU libre antes de arrancar */
   stop_foreign_units();
-  run("systemctl --user stop stack-gufo >/dev/null 2>&1 || true");
+  svc_quiet("stop", "stack-gufo");
   ensure_gpu_free(o->force);
   {
     long long need = 0;
@@ -2463,7 +2773,7 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
     int port = port_of(sel[i].id, sel[i].mod);
     char url[64];
     printf("Cargando %s...\n", sel[i].id);
-    run("systemctl --user restart %s || true", u);
+    svc("restart", u);
     snprintf(url, sizeof url, "http://127.0.0.1:%d/ready", port);
     if (!wait_url(url, 600)) {
       fprintf(stderr, "No cargo %s (memoria?); sigo sin el.\n", sel[i].id);
@@ -2474,7 +2784,7 @@ static void cmd_up_gufo(UpOpts *o, int argc, char **argv, const char *modality) 
   }
   if (failed) {
     write_units();
-    if (comp_on("litellm")) run("systemctl --user restart stack-litellm");
+    if (comp_on("litellm")) svc("restart", "stack-litellm");
     extras_systemctl("restart");
   }
   wait_components(want_chat);
@@ -2688,7 +2998,7 @@ static void reload(void) { /* regenera y reinicia solo lo que cambio */
     if (engine_is_halogen()) discover_served();
   }
   if (comp_on("litellm")) {
-    run("systemctl --user restart stack-litellm");
+    svc("restart", "stack-litellm");
     if (!wait_url("http://127.0.0.1:4000/health/liveliness", 600))
       die("LiteLLM no arranco: strix-serve logs litellm");
   }
@@ -2765,15 +3075,12 @@ static void cmd_add(int argc, char **argv) {
   reload();
   pub = public_name(m, mod);
   printf("Cargando %s en una instancia nueva...\n", pub);
-  run("systemctl --user restart %s || true", u);
+  svc("restart", u);
   snprintf(url, sizeof url, "http://127.0.0.1:%d/ready", port);
   if (!wait_url(url, 600)) {
     fprintf(stderr, "No cargo (memoria?). Ultimas lineas:\n");
     {
-      char *jc = xasprintf("journalctl --user -u %s --no-pager -n 15 2>/dev/null | cut -c1-300 >&2", u);
-      int rc = run("%s", jc);
-      (void)rc;
-      free(jc);
+      show_logs(u, 15);
     }
     drop_extra(m, mod);
     reload();
@@ -2803,15 +3110,15 @@ static char *cmd_line(const char *cmd) { /* primera linea de la salida, o "" */
 
 static char *gufo_image_id(void) {
   return cmd_line(xasprintf(
-    "podman image inspect --format '{{.Id}}' %s 2>/dev/null", shq(GUFO_IMG)));
+    "%s image inspect --format '{{.Id}}' %s 2>/dev/null", CT, shq(GUFO_IMG)));
 }
 
 /* gufo extension <args> con la imagen actual y las extensiones de `dir` */
 static int extension_cmd(const char *dir, const char *args) {
-  return run("podman run --rm --userns=keep-id:uid=1000,gid=1000 "
+  return run("%s run --rm %s "
              "-e GUFO_EXTENSIONS_DIR=/extensions -v %s "
              "%s gufo extension %s",
-             shq(xasprintf("%s:/extensions:z", dir)), shq(GUFO_IMG), args);
+             CT, run_as(), shq(xasprintf("%s:/extensions:z", dir)), shq(GUFO_IMG), args);
 }
 
 /* ¿hay extensiones sin compilar para la imagen actual? */
@@ -2830,14 +3137,14 @@ static int restart_wait(const UpdInst *x) {
   char url[64];
   time_t start = time(NULL);
   snprintf(url, sizeof url, "http://127.0.0.1:%d/ready", x->port);
-  run("systemctl --user reset-failed %s >/dev/null 2>&1 || true", x->unit);
-  if (run("systemctl --user restart %s", x->unit)) return 0;
+  svc_quiet("reset-failed", x->unit);
+  if (svc("restart", x->unit)) return 0;
   while (time(NULL) - start < 600) {
     char *r;
     int loops;
     if (wait_url(url, 3)) return 1;
     /* systemd la relanza sin fin: a la tercera caida no va a arrancar */
-    r = cmd_line(xasprintf("systemctl --user show -p NRestarts --value %s", x->unit));
+    r = svc_restarts(x->unit);
     loops = atoi(r);
     free(r);
     if (loops >= 3) return 0;
@@ -2871,7 +3178,7 @@ static void cmd_update(int argc, char **argv) {
   if (is_dir(staged)) ss_rmtree(staged);
 
   before = gufo_image_id();
-  if (run("podman pull %s", shq(GUFO_IMG))) die("no pude descargar %s", GUFO_IMG);
+  if (run("%s pull %s", CT, shq(GUFO_IMG))) die("no pude descargar %s", GUFO_IMG);
   now = gufo_image_id();
   if (!*now) die("no encuentro la imagen %s", GUFO_IMG);
 
@@ -2881,9 +3188,9 @@ static void cmd_update(int argc, char **argv) {
   if (!u) die("memoria agotada");
   for (i = -1; i < cnt && !engine_is_halogen(); i++) {
     char *unit = i < 0 ? xstrdup("stack-gufo") : slug(x[i].id, x[i].mod);
-    char *st = cmd_line(xasprintf("systemctl --user is-active %s 2>/dev/null", unit));
+    char *st = svc_state(unit);
     char *img = cmd_line(xasprintf(
-      "podman inspect --type container --format '{{.Image}}' %s 2>/dev/null", unit));
+      "%s inspect --type container --format '{{.Image}}' %s 2>/dev/null", CT, unit));
     int up = !strcmp(st, "active");
     if (up && *img && strcmp(img, now) && !back) back = xstrdup(img);
     /* parada a proposito, o ya con esta imagen: no hay que tocarla */
@@ -2915,7 +3222,7 @@ static void cmd_update(int argc, char **argv) {
     if (run("cp -a -- %s %s", shq(EXTDIR), shq(staged)) ||
         extension_cmd(staged, "update") || extensions_stale(staged)) {
       ss_rmtree(staged);
-      if (back) run("podman tag %s %s", shq(back), shq(GUFO_IMG));
+      if (back) run("%s tag %s %s", CT, shq(back), shq(GUFO_IMG));
       die("las extensiones no compilan con la version nueva; %s.\n"
           "Las instancias en marcha no se han tocado.",
           back ? "vuelvo a dejar la anterior"
@@ -2928,7 +3235,11 @@ static void cmd_update(int argc, char **argv) {
   if (!restart) {
     ss_rmtree(old);
     printf("Gufo listo. Se usara al reiniciar cada instancia:\n");
-    for (i = 0; i < n; i++) printf("  systemctl --user restart %s\n", u[i].unit);
+    for (i = 0; i < n; i++)
+      if (is_docker()) printf("  %s\n", u[i].unit);
+      else printf("  systemctl --user restart %s\n", u[i].unit);
+    /* `docker restart` seguiria con la imagen vieja */
+    if (is_docker()) printf("Con: strix-serve up\n");
     return;
   }
   for (i = 0; i < n && !failed; i++) {
@@ -2939,14 +3250,14 @@ static void cmd_update(int argc, char **argv) {
     /* si ya fallaba antes, la culpa no es de la version nueva */
     if (u[i].up && back) failed = 1;
     else {
-      fprintf(stderr, "%s no arranca: journalctl --user -u %s\n", u[i].unit, u[i].unit);
+      fprintf(stderr, "%s no arranca: %s\n", u[i].unit, logs_cmd(u[i].unit, ""));
       pending = 1;
     }
   }
   if (failed) {
     fprintf(stderr, "%s no arranca con la version nueva; vuelvo a la anterior. "
-                    "Detalle: journalctl --user -u %s\n", u[i - 1].unit, u[i - 1].unit);
-    if (run("podman tag %s %s", shq(back), shq(GUFO_IMG)))
+                    "Detalle: %s\n", u[i - 1].unit, logs_cmd(u[i - 1].unit, ""));
+    if (run("%s tag %s %s", CT, shq(back), shq(GUFO_IMG)))
       die("no pude recuperar la imagen anterior (%s)", back);
     if (stale && (rename(EXTDIR, staged) || rename(old, EXTDIR)))
       die("no pude recuperar las extensiones; estan en %s", old);
@@ -3046,12 +3357,12 @@ static void cmd_share(const char *what) {
           "Si compartes antes, un extrano podria quedarse con ella.");
     free(cfg.s);
   }
-  run("podman rm -f stack-tunnel >/dev/null 2>&1 || true");
+  run("%s rm -f stack-tunnel >/dev/null 2>&1 || true", CT);
   token = envval("TUNNEL_TOKEN");
   if (*token) {
-    run("TUNNEL_TOKEN=%s podman run -d --name stack-tunnel --network stack "
+    run("TUNNEL_TOKEN=%s %s run -d --name stack-tunnel --network stack "
         "-e TUNNEL_TOKEN %s tunnel --no-autoupdate run >/dev/null",
-        shq(token), shq(CF_IMG));
+        shq(token), CT, shq(CF_IMG));
     printf("Tunel con nombre activo. El destino (http://%s:%d) se configura en el panel de Cloudflare.\n",
            name, inner);
     free(token);
@@ -3060,8 +3371,8 @@ static void cmd_share(const char *what) {
   free(token);
   {
     char *cmd = xasprintf(
-      "podman run -d --name stack-tunnel --network stack %s "
-      "tunnel --no-autoupdate --url http://%s:%d >/dev/null", shq(CF_IMG), name,
+      "%s run -d --name stack-tunnel --network stack %s "
+      "tunnel --no-autoupdate --url http://%s:%d >/dev/null", CT, shq(CF_IMG), name,
       inner);
     run("%s", cmd);
     free(cmd);
@@ -3070,7 +3381,7 @@ static void cmd_share(const char *what) {
     char *url = NULL;
     int i;
     for (i = 0; i < 30 && !url; i++) {
-      FILE *f = popen("podman logs stack-tunnel 2>&1", "r");
+      FILE *f = popen(xasprintf("%s logs stack-tunnel 2>&1", CT), "r");
       char buf[512];
       if (f) {
         while (!url && fgets(buf, sizeof buf, f))
@@ -3079,7 +3390,7 @@ static void cmd_share(const char *what) {
       }
       if (!url) sleep_s(2);
     }
-    if (!url) die("no llego la URL: podman logs stack-tunnel");
+    if (!url) die("no llego la URL: %s logs stack-tunnel", CT);
     printf("Publico en Internet: %s\n", url);
     printf("Para cortarlo: strix-serve unshare\n");
     free(url);
@@ -3087,7 +3398,7 @@ static void cmd_share(const char *what) {
 }
 
 static void cmd_down(void) {
-  run("podman rm -f stack-tunnel >/dev/null 2>&1 || true");
+  run("%s rm -f stack-tunnel >/dev/null 2>&1 || true", CT);
   extras_systemctl("stop");
   systemctl_units("stop", 1, 1);
   printf("Detenido.\n");
@@ -3101,9 +3412,9 @@ static char *current_tunnel_url(void) {
   char buf[512];
   char *url = NULL;
   if (!comp_on("tunnel")) return NULL;
-  if (run("podman inspect -f '{{.State.Running}}' stack-tunnel 2>/dev/null | grep -qx true"))
+  if (run("%s inspect -f '{{.State.Running}}' stack-tunnel 2>/dev/null | grep -qx true", CT))
     return NULL;
-  f = popen("podman logs --tail 100 stack-tunnel 2>&1", "r");
+  f = popen(xasprintf("%s logs --tail 100 stack-tunnel 2>&1", CT), "r");
   if (!f) return NULL;
   while (!url && fgets(buf, sizeof buf, f)) url = extract_tunnel_url(buf);
   pclose(f);
@@ -3133,14 +3444,14 @@ static void cmd_status(void) {
     printf("URL del tunel: no disponible (buscala con: strix-serve logs tunnel)\n");
   free(tunnel_url);
   free(e);
-  run("podman ps --filter name=stack- --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'");
+  run("%s ps --filter name=stack- --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'", CT);
   printf("\n");
   list_running();
 }
 
 static void cmd_logs(const char *which) {
   if (which && !strcmp(which, "halogen")) {
-    if (run("journalctl --user -u stack-gufo.service -n 100 -f --no-pager"))
+    if (run("%s", logs_cmd("stack-gufo", is_docker() ? "--tail 100 -f" : "-n 100 -f")))
       die("no se pudo consultar el diario de stack-gufo");
     return;
   }
@@ -3148,7 +3459,7 @@ static void cmd_logs(const char *which) {
   char *name = !which || !*which
                    ? xstrdup("stack-gufo")
                    : xasprintf("stack-%s", which);
-  run("podman logs -f --tail 100 %s", shq(name));
+  run("%s logs -f --tail 100 %s", CT, shq(name));
   free(name);
 }
 
@@ -3381,6 +3692,8 @@ static void cmd_autostart(const char *what) {
   }
   write_units();
   printf("Autoarranque: %s\n", what);
+  if (is_docker() && !strcmp(what, "on"))
+    printf("Docker tiene que arrancar con el equipo: sudo systemctl enable docker\n");
   free(path);
 }
 
@@ -3392,8 +3705,8 @@ static void cmd_chat(const char *what) {
   else if (strcmp(what, "off") == 0) on = 0;
   else die("uso: strix-serve chat on|off");
   if (!on) {
-    run("systemctl --user stop stack-webui >/dev/null 2>&1 || true");
-    run("systemctl --user disable stack-webui >/dev/null 2>&1 || true");
+    svc_quiet("stop", "stack-webui");
+    svc_quiet("disable", "stack-webui");
   }
   set_chat(on);
   write_units();
@@ -3401,7 +3714,7 @@ static void cmd_chat(const char *what) {
     if (!comp_on("webui"))
       printf("El componente webui esta apagado: strix-serve component webui on\n");
     if (strcmp(state_of("stack-litellm"), "activo") == 0) {
-      run("systemctl --user restart stack-webui");
+      svc("restart", "stack-webui");
       if (!wait_url("http://127.0.0.1:3000/health", 900))
         die("Open WebUI no arranco: strix-serve logs webui");
       printf("Chat activo: http://127.0.0.1:3000\n");
@@ -3443,7 +3756,7 @@ static void cmd_lan(const char *what) {
     if (strcmp(state_of(u), "activo") == 0) {
       char url[64];
       printf("Reiniciando %s...\n", id);
-      run("systemctl --user restart %s", u);
+      svc("restart", u);
       snprintf(url, sizeof url, "http://127.0.0.1:%d/ready", bind_port() + i + 1);
       if (!wait_url(url, 600))
         fprintf(stderr, "No volvio a arrancar %s; detalle: strix-serve logs %s\n",
@@ -3456,14 +3769,14 @@ static void cmd_lan(const char *what) {
   free_extras(x, n);
   if (strcmp(state_of("stack-litellm"), "activo") == 0) {
     printf("Reiniciando stack-litellm...\n");
-    run("systemctl --user restart stack-litellm");
+    svc("restart", "stack-litellm");
     if (!wait_url("http://127.0.0.1:4000/health/liveliness", 600))
       die("LiteLLM no arranco: strix-serve logs litellm");
     running = 1;
   }
   if (chat_on() && strcmp(state_of("stack-webui"), "activo") == 0) {
     printf("Reiniciando stack-webui...\n");
-    run("systemctl --user restart stack-webui");
+    svc("restart", "stack-webui");
     if (!wait_url("http://127.0.0.1:3000/health", 900))
       die("Open WebUI no arranco: strix-serve logs webui");
     running = 1;
@@ -3472,7 +3785,8 @@ static void cmd_lan(const char *what) {
     printf("No habia nada corriendo; se aplica en el proximo up.\n");
     return;
   }
-  if (run("systemctl is-active --quiet firewalld") == 0)
+  /* Docker publica los puertos por encima del cortafuegos */
+  if (!is_docker() && run("systemctl is-active --quiet firewalld") == 0)
     printf("Ojo: firewalld esta activo. Si desde otros equipos no conecta, "
            "abre los puertos:\n"
            "  sudo firewall-cmd --permanent --add-port=3000/tcp "
@@ -3521,8 +3835,8 @@ static void cmd_component(int argc, char **argv) {
   printf("%s: %s\n", argv[0], on ? "on" : "off");
   if (!on) {
     char *u = xasprintf("stack-%s", argv[0]);
-    run("systemctl --user stop %s >/dev/null 2>&1 || true", u);
-    run("systemctl --user disable %s >/dev/null 2>&1 || true", u);
+    svc_quiet("stop", u);
+    svc_quiet("disable", u);
     free(u);
   }
   write_units(); /* genera o quita las unidades y recarga systemd */
@@ -3530,8 +3844,9 @@ static void cmd_component(int argc, char **argv) {
     printf("El chat esta apagado: enciendolo con strix-serve chat on.\n");
   if (!strcmp(argv[0], "webui") && on && !comp_on("litellm"))
     printf("Aviso: el chat necesita LiteLLM (component litellm on).\n");
-  printf("Arrancalo con: strix-serve up (o systemctl --user start stack-%s)\n",
-         argv[0]);
+  if (is_docker()) printf("Arrancalo con: strix-serve up\n");
+  else printf("Arrancalo con: strix-serve up (o systemctl --user start stack-%s)\n",
+              argv[0]);
 }
 
 static void cmd_profiles(int argc, char **argv) {
@@ -3874,11 +4189,14 @@ static void cmd_doctor(int argc, char **argv) {
                    "ejecuta como root con -v /sys:/host/sys");
   }
 
-  if (run("command -v podman >/dev/null 2>&1") == 0)
-    chk("ok", "podman disponible");
-  else {
-    chk("error", "podman no esta en el PATH");
+  if (!have(CT)) {
+    chk("error", "%s no esta en el PATH", CT);
     errors++;
+  } else if (is_docker() && run("docker info >/dev/null 2>&1")) {
+    chk("error", "docker no responde: arranca el servicio y añade tu usuario al grupo docker");
+    errors++;
+  } else {
+    chk("ok", "%s disponible", CT);
   }
 
   if (port_busy(bind_port())) {
@@ -3976,6 +4294,7 @@ static void usage(void) {
 "  opciones de up: --profile <n> --port <n> --npu --chat/--no-chat\n"
 "                  --dry-run (imprime la unidad y no arranca nada)\n"
 "                  --force|--yes (sin preguntar si hay que liberar la GPU)\n"
+"strix-serve runtime [podman|docker]  motor de contenedores\n"
 "strix-serve doctor [--npu]      comprobaciones: GPU, NPU, memoria, puerto\n"
 "strix-serve component <n> <on|off>\n"
 "                                litellm | webui | db | tunnel (stack opcional)\n"
@@ -4071,10 +4390,14 @@ int main(int argc, char **argv) {
   {
     const char *gm = getenv("GUFO_MODELS");
     MODELS = gm && *gm ? xstrdup(gm) : gmodels;
-    UNITS = xasprintf("%s/.config/containers/systemd", home);
   }
+  RTFILE = xasprintf("%s/runtime", HERE);
+  pick_runtime();
+  UNITS = units_dir(home);
+  mkdir_p(UNITS);
 
   if (!strcmp(cmd, "up")) cmd_up(argc - 2, argv + 2);
+  else if (!strcmp(cmd, "runtime")) cmd_runtime(argc > 2 ? argv[2] : NULL);
   else if (!strcmp(cmd, "switch")) cmd_switch(argc - 2, argv + 2);
   else if (!strcmp(cmd, "down")) cmd_down();
   else if (!strcmp(cmd, "status")) cmd_status();
@@ -4096,7 +4419,7 @@ int main(int argc, char **argv) {
   else if (!strcmp(cmd, "rm")) cmd_rm(argc > 2 ? argv[2] : NULL);
   else if (!strcmp(cmd, "share")) cmd_share(argc > 2 ? argv[2] : NULL);
   else if (!strcmp(cmd, "unshare")) {
-    run("podman rm -f stack-tunnel >/dev/null 2>&1 || true");
+    run("%s rm -f stack-tunnel >/dev/null 2>&1 || true", CT);
     printf("Ya no es publico.\n");
   } else if (!strcmp(cmd, "keys")) cmd_keys();
   else if (!strcmp(cmd, "autostart")) cmd_autostart(argc > 2 ? argv[2] : NULL);

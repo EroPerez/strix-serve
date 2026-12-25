@@ -89,6 +89,29 @@ de lo que fija la propia herramienta, así que mandan ellas:
     HALOGEN_CTX=262144
     HALOGEN_KV_POOL_POSITIONS=524288
 
+## Podman o Docker
+
+strix-serve usa Podman (rootless, con servicios Quadlet). También funciona con
+Docker:
+
+    strix-serve runtime            # el motor en uso
+    strix-serve runtime docker     # cambiar (antes: strix-serve down)
+
+Sin elegir nada usa Podman, o Docker si es el único instalado. La variable
+`STRIX_SERVE_RUNTIME` manda sobre lo elegido. Tu usuario debe poder usar Docker
+(grupo `docker`).
+
+Con Docker no hay systemd de usuario: strix-serve traduce las mismas unidades
+(en `state/units/`) a `docker run`, y Docker reinicia los contenedores que caen.
+Diferencias:
+
+- `autostart on` necesita que Docker arranque con el equipo
+  (`sudo systemctl enable docker`).
+- Con `lan on`, Docker abre los puertos aunque el cortafuegos los bloquee.
+- Las imágenes y los volúmenes (usuarios de Open WebUI, claves de LiteLLM) son
+  de cada motor: al cambiar no se trasladan. Los modelos sí se comparten.
+- Docker rootless no está probado.
+
 ## Direcciones
 
 | Qué | Dónde |

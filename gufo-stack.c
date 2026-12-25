@@ -120,14 +120,36 @@ static void buf_add(Buf *b, const char *fmt, ...) {
 
 static void buf_init(Buf *b) { b->s = NULL; b->n = 0; b->cap = 0; }
 
+/* `s` como una sola palabra de sh, con sus comillas. Todo lo que venga de fuera
+ * (argumentos, rutas, entorno) entra en una orden solo a traves de esto. No se
+ * libera: el proceso dura lo que la orden. */
+static char *shq(const char *s) {
+  char *out = malloc(4 * strlen(s) + 3), *p = out;
+  if (!out) die("memoria agotada");
+  *p++ = '\'';
+  for (; *s; s++) {
+    if (*s == '\'') {
+      memcpy(p, "'\\''", 4);
+      p += 4;
+    } else {
+      *p++ = *s;
+    }
+  }
+  *p++ = '\'';
+  *p = 0;
+  return out;
+}
+
 /* ejecuta un comando; devuelve su codigo de salida (-1 si no pudo) */
 static int run(const char *fmt, ...) {
-  char cmd[8192];
+  char *cmd = NULL;
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(cmd, sizeof cmd, fmt, ap);
+  /* sin tope: una orden cortada a medias haria otra cosa */
+  if (vasprintf(&cmd, fmt, ap) < 0) die("memoria agotada");
   va_end(ap);
   int rc = system(cmd);
+  free(cmd);
   if (rc == -1) return -1;
   return WIFEXITED(rc) ? WEXITSTATUS(rc) : 128 + WTERMSIG(rc);
 }
@@ -495,10 +517,11 @@ static int gufo_cli(int argc, char **argv) { /* podman run ... gufo <args> */
   buf_init(&b);
   buf_add(&b, "podman run --rm %s--userns=keep-id:uid=1000,gid=1000 "
               "-e GUFO_MODELS_DIR=/models -e GUFO_EXTENSIONS_DIR=/extensions "
-              "-v '%s:/models:z' -v '%s:/extensions:z' '%s' gufo",
-          isatty(1) ? "-t " : "", MODELS, EXTDIR, GUFO_IMG);
+              "-v %s -v %s %s gufo",
+          isatty(1) ? "-t " : "", shq(xasprintf("%s:/models:z", MODELS)),
+          shq(xasprintf("%s:/extensions:z", EXTDIR)), shq(GUFO_IMG));
   for (i = 0; i < argc; i++)
-    buf_add(&b, " '%s'", argv[i]);
+    buf_add(&b, " %s", shq(argv[i]));
   rc = run("%s", b.s);
   free(b.s);
   return rc;
@@ -527,8 +550,9 @@ static void cmd_gufo(int argc, char **argv) {
               "--group-add keep-groups --ulimit memlock=-1:-1 "
               "--userns=keep-id:uid=1000,gid=1000 "
               "-e GUFO_MODELS_DIR=/models -e GUFO_EXTENSIONS_DIR=/extensions "
-              "-v '%s:/models:z' -v '%s:/extensions:z'",
-          isatty(1) ? "-t " : "", MODELS, EXTDIR);
+              "-v %s -v %s",
+          isatty(1) ? "-t " : "", shq(xasprintf("%s:/models:z", MODELS)),
+          shq(xasprintf("%s:/extensions:z", EXTDIR)));
   /* `extension install <carpeta>`: la carpeta local se monta dentro del
    * contenedor y se pasa la ruta de dentro (el contenedor no ve el host). */
   if (argc >= 3 && !strcmp(argv[0], "extension") && !strcmp(argv[1], "install")) {
@@ -537,14 +561,15 @@ static void cmd_gufo(int argc, char **argv) {
     if (real && !stat(real, &st) && S_ISDIR(st.st_mode)) {
       const char *base = strrchr(real, '/');
       base = base ? base + 1 : real;
-      buf_add(&b, " -v '%s:/ext-src/%s:z'", real, base);
+      buf_add(&b, " -v %s",
+              shq(xasprintf("%s:/ext-src/%s:z", real, base)));
       argv[2] = xasprintf("/ext-src/%s", base);
     }
     free(real);
   }
-  buf_add(&b, " '%s' gufo", GUFO_IMG);
+  buf_add(&b, " %s gufo", shq(GUFO_IMG));
   for (i = 0; i < argc; i++)
-    buf_add(&b, " '%s'", argv[i]);
+    buf_add(&b, " %s", shq(argv[i]));
   rc = run("%s", b.s);
   free(b.s);
   exit(rc);
@@ -979,7 +1004,7 @@ static void write_units(void) {
 static int wait_url(const char *url, int segundos) {
   int i;
   char cmd[1024];
-  snprintf(cmd, sizeof cmd, "curl -sf -m 3 '%s' >/dev/null 2>&1", url);
+  snprintf(cmd, sizeof cmd, "curl -sf -m 3 %s >/dev/null 2>&1", shq(url));
   for (i = 0; i < segundos; i += 3) {
     if (run("%s", cmd) == 0) return 1;
     sleep_s(3);
@@ -989,7 +1014,8 @@ static int wait_url(const char *url, int segundos) {
 
 static char *state_of(const char *container) { /* activo | detenido */
   char *cmd = xasprintf(
-    "podman ps --format '{{.Names}}' 2>/dev/null | grep -qx '%s'", container);
+    "podman ps --format '{{.Names}}' 2>/dev/null | grep -qx %s",
+    shq(container));
   int rc = run("%s", cmd);
   free(cmd);
   return xstrdup(rc == 0 ? "activo" : "detenido");
@@ -1029,8 +1055,8 @@ static void check_linked(void) {
   char **lines;
   int n = 0, i;
   char *cmd = xasprintf(
-    "curl -sf -m 15 -H 'Authorization: Bearer %s' http://127.0.0.1:4000/v1/models",
-    key);
+    "curl -sf -m 15 -H %s http://127.0.0.1:4000/v1/models",
+    shq(xasprintf("Authorization: Bearer %s", key)));
   FILE *f = popen(cmd, "r");
   Buf got;
   if (!f) die("no pude consultar LiteLLM");
@@ -1632,8 +1658,9 @@ static void cmd_share(const char *what) {
   run("podman rm -f stack-tunnel >/dev/null 2>&1 || true");
   token = envval("TUNNEL_TOKEN");
   if (*token) {
-    run("TUNNEL_TOKEN='%s' podman run -d --name stack-tunnel --network stack "
-        "-e TUNNEL_TOKEN '%s' tunnel --no-autoupdate run >/dev/null", token, CF_IMG);
+    run("TUNNEL_TOKEN=%s podman run -d --name stack-tunnel --network stack "
+        "-e TUNNEL_TOKEN %s tunnel --no-autoupdate run >/dev/null",
+        shq(token), shq(CF_IMG));
     printf("Tunel con nombre activo. El destino (http://%s:%d) se configura en el panel de Cloudflare.\n",
            name, inner);
     free(token);
@@ -1642,8 +1669,9 @@ static void cmd_share(const char *what) {
   free(token);
   {
     char *cmd = xasprintf(
-      "podman run -d --name stack-tunnel --network stack '%s' "
-      "tunnel --no-autoupdate --url http://%s:%d >/dev/null", CF_IMG, name, inner);
+      "podman run -d --name stack-tunnel --network stack %s "
+      "tunnel --no-autoupdate --url http://%s:%d >/dev/null", shq(CF_IMG), name,
+      inner);
     run("%s", cmd);
     free(cmd);
   }
@@ -1696,7 +1724,7 @@ static void cmd_status(void) {
 
 static void cmd_logs(const char *which) {
   char *name = which && *which ? xasprintf("stack-%s", which) : xstrdup("stack-gufo");
-  run("podman logs -f --tail 100 '%s'", name);
+  run("podman logs -f --tail 100 %s", shq(name));
   free(name);
 }
 

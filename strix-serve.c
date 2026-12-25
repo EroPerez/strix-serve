@@ -1318,6 +1318,28 @@ static int has_safetensors(const char *dir) {
   return found;
 }
 
+/* cuantos .gguf independientes hay en la raiz del directorio (sin dflash ni
+ * mmproj; las partes divididas de un mismo modelo cuentan como una)? los
+ * modelos de varios ficheros (NeuTTS: backbone+decoder+voice-encoder) los
+ * sondea la extension desde la carpeta, no desde un fichero suelto */
+static int multi_gguf(const char *dir) {
+  DIR *d = opendir(dir);
+  struct dirent *e;
+  int n = 0, parts = 0;
+  if (!d) return 0;
+  while ((e = readdir(d)) != NULL) {
+    const char *name = e->d_name;
+    size_t l = strlen(name);
+    if (l < 5 || strcasecmp(name + l - 5, ".gguf") != 0) continue;
+    if (hassubstr_ci(name, "dflash") || hassubstr_ci(name, "mmproj")) continue;
+    if (hassubstr_ci(name, "-of-")) { parts++; continue; }
+    n++;
+  }
+  closedir(d);
+  if (parts) return 0; /* modelo dividido: find_gguf ya coge la primera parte */
+  return n > 1;
+}
+
 /* valor de --model: el id si gufo lo registra, la ruta al gguf si es propio,
  * o el directorio si trae safetensors (los sondea la extension) o no es LLM */
 static char *weights_of(const char *m, const char *mod) {
@@ -1325,6 +1347,9 @@ static char *weights_of(const char *m, const char *mod) {
   char *f;
   if (is_gufo_model(m)) { free(dir); return xstrdup(m); }
   f = modality_info(mod)->dir ? NULL : find_gguf(dir, 0);
+  /* modelo de varios .gguf (NeuTTS): fuera de los LLM se pasa la carpeta y
+   * la extension la sondea entera */
+  if (f && !is_llm(mod) && multi_gguf(dir)) { free(f); f = NULL; }
   /* fuera de los LLM el modelo puede ser una carpeta (safetensors, diffusers);
    * dentro de los LLM tambien si trae safetensors (p. ej. el INT4 de
    * Muse-Glimmer, que sondea la extension) */

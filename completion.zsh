@@ -104,6 +104,7 @@ _strix_serve() {
       'keys:ver usuario y claves de LiteLLM'
       'chat:encender o apagar el chat (Open WebUI)'
       'lan:compartir en la red local (o solo localhost)'
+      'runtime:motor de contenedores (podman o docker)'
       'autostart:arrancar al iniciar sesion'
       'version:mostrar la version del binario'
       'help:ayuda'
@@ -133,6 +134,7 @@ _strix_serve() {
     lan)     (( CURRENT == 3 )) && compadd -- on off ;;
     logs)    (( CURRENT == 3 )) && compadd -- gufo halogen litellm webui db tunnel gufo-${^unidades//[^A-Za-z0-9]/-} ;;
     models)  compadd -- --registry ;;
+    runtime) (( CURRENT == 3 )) && compadd -- podman docker ;;
     update)  (( CURRENT == 3 )) && compadd -- --no-restart ;;
     gufo)    compadd -- serve prompt chat bench eval video transcribe speak \
                 decide diagnose extension model help ;;

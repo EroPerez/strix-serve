@@ -90,6 +90,29 @@ come after whatever strix-serve sets, so they win:
     HALOGEN_CTX=262144
     HALOGEN_KV_POOL_POSITIONS=524288
 
+## Podman or Docker
+
+strix-serve uses Podman (rootless, with Quadlet services). It also works with
+Docker:
+
+    strix-serve runtime            # the runtime in use
+    strix-serve runtime docker     # switch (first: strix-serve down)
+
+With nothing chosen it uses Podman, or Docker when that is the only one
+installed. `STRIX_SERVE_RUNTIME` overrides the choice. Your user needs access to
+Docker (the `docker` group).
+
+Docker has no user systemd: strix-serve translates the same units (in
+`state/units/`) to `docker run`, and Docker restarts containers that die.
+Differences:
+
+- `autostart on` needs Docker to start at boot (`sudo systemctl enable docker`),
+  and only brings back what was running: after `down`, run `up`.
+- With `lan on`, Docker opens the ports even if the firewall blocks them.
+- Images and volumes (Open WebUI users, LiteLLM keys) belong to each runtime
+  and are not moved when you switch. Models are shared.
+- Rootless Docker is untested.
+
 ## Addresses
 
 | What | Where |
